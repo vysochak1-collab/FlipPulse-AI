@@ -337,6 +337,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
                 .header("Signature", sig)
                 .header("Recv-Window", "5000")
                 .get()
+                .build()
             try {
                 client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string() ?: ""
