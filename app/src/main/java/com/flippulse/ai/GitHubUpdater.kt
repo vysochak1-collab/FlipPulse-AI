@@ -257,7 +257,7 @@ class GitHubUpdater(private val context: Context) {
                 }
             }
 
-            // Validate APK ZIP header ("PK")
+            // Validate APK ZIP header (PK 03 04)
             if (!isValidApkZip(outFile)) {
                 outFile.delete()
                 statusText = "Файл APK пошкоджений або неповний"

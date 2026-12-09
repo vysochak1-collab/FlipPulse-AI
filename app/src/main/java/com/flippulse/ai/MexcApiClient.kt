@@ -340,7 +340,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
             try {
                 client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string() ?: ""
-                    val ok = resp.isSuccessful && body.contains(""success":true")
+                    val ok = resp.isSuccessful && body.contains("\"success\":true")
                     if (ok) {
                         true to "MEXC Futures API підключено успішно (KYC Futures API активний)"
                     } else {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>FlipPulse AI v1.6</title>
+<title>FlipPulse AI v1.6.1</title>
 <style>
   :root {
     --bg: #090d16;
@@ -283,7 +283,7 @@
 <div class="topbar">
   <div class="brand">
     <span id="scanDot" class="dot"></span>
-    <span id="appTitle">FlipPulse AI v1.6</span>
+    <span id="appTitle">FlipPulse AI v1.6.1</span>
   </div>
   <div class="badges">
     <span id="wsBadge" class="pill">WS...</span>
@@ -700,7 +700,7 @@ function renderState(s) {
   const wl = (st.watchlist || 'BTC_USDT,ETH_USDT,SOL_USDT,HYPE_USDT').split(',').map(x => x.trim()).filter(Boolean);
   const activeSym = s.activeSymbol || 'BTC_USDT';
   document.getElementById('pairStrip').innerHTML = wl.map(sym =>
-    '<div class="chip ' + (sym === activeSym ? 'active' : '') + '" onclick="selectPair('' + sym + '')">' + sym.replace('_USDT', '') + '</div>'
+    '<div class="chip ' + (sym === activeSym ? 'active' : '') + '" onclick="selectPair(\'' + sym + '\')" >' + sym.replace('_USDT', '') + '</div>'
   ).join('');
 
   document.querySelectorAll('.chip.tf').forEach(el => {
@@ -808,7 +808,7 @@ function renderState(s) {
         '<b class="' + cls + '">' + (p.pnlPct >= 0 ? '+' : '') + p.pnlPct.toFixed(2) + '%</b>' +
       '</div>' +
       '<div style="font-size:11px;color:var(--muted);margin:4px 0;">Вхід: ' + fmtPrice(p.entryPrice) + ' | Зараз: ' + fmtPrice(p.currentPrice) + ' | SL: ' + fmtPrice(p.stopLoss) + ' | TP: ' + fmtPrice(p.tp2) + '</div>' +
-      '<button class="red small" onclick="closePos('' + p.id + '')">Закрити угоду</button>' +
+      '<button class="red small" onclick="closePos(\'' + p.id + '\')" >Закрити угоду</button>' +
     '</div>';
   }).join('');
 
@@ -823,7 +823,7 @@ function renderState(s) {
   if (radar.length > 0) {
     document.getElementById('radarList').innerHTML = radar.map(r => {
       const dirCls = r.direction === 'LONG' ? 'long-txt' : (r.direction === 'SHORT' ? 'short-txt' : 'amber-txt');
-      return '<div class="radar-item" onclick="selectPairAndGo('' + r.symbol + '')">' +
+      return '<div class="radar-item" onclick="selectPairAndGo(\'' + r.symbol + '\')" >' +
         '<div>' +
           '<div style="font-weight:800;font-size:13px;">' + r.symbol + ' <span class="' + dirCls + '">' + r.direction + '</span></div>' +
           '<div style="font-size:11px;color:var(--muted);">' + (r.signalStage || 'SCAN') + ' · ' + (r.freshnessStatus || 'WAIT') + ' · До рівня: ' + Number(r.distanceToSweepPct || 0).toFixed(2) + '% · Вік: ' + (r.signalAgeSec || 0) + 'с</div>' +

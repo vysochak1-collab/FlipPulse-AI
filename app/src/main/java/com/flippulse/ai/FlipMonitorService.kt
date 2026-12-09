@@ -760,8 +760,7 @@ class FlipMonitorService : Service() {
         val c = chatId.ifBlank { store.getTelegramChatId() }
         val res = telegram.sendHtmlMessage(
             t, c,
-            "✅ <b>FlipPulse AI v${BuildConfig.VERSION_NAME}</b> підключено до Telegram!
-Увімкнено 2-етапні сигнали (🟡 ПІДГОТОВКА → 🟢 ФЛІП ЗАРАЗ) з кнопками 1-клік входу на ПК."
+            "✅ <b>FlipPulse AI v${BuildConfig.VERSION_NAME}</b> підключено до Telegram!\nУвімкнено 2-етапні сигнали (🟡 ПІДГОТОВКА → 🟢 ФЛІП ЗАРАЗ) з кнопками 1-клік входу на ПК."
         )
         addLog(if (res.first) "SYSTEM" else "WARN", res.second)
         return res

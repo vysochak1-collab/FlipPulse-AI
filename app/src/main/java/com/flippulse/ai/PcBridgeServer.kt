@@ -98,19 +98,12 @@ class PcBridgeServer(
 
     private fun writeHttp(out: OutputStream, status: String, contentType: String, body: ByteArray) {
         val header = buildString {
-            append("HTTP/1.1 $status
-")
-            append("Content-Type: $contentType
-")
-            append("Content-Length: ${body.size}
-")
-            append("Access-Control-Allow-Origin: *
-")
-            append("Cache-Control: no-store
-")
-            append("Connection: close
-
-")
+            append("HTTP/1.1 $status\r\n")
+            append("Content-Type: $contentType\r\n")
+            append("Content-Length: ${body.size}\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: close\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
         out.write(body)

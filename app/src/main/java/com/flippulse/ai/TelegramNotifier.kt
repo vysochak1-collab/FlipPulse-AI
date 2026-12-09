@@ -33,10 +33,6 @@ class TelegramNotifier {
     private fun esc(s: String): String =
         s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    /**
-     * Builds MEXC URL with client-side #fp_ hash parameters (NEVER transmitted to MEXC servers over HTTP!)
-     * so clicking the button on PC automatically fills Price, Amount, Leverage, SL & TP via our Chrome Extension.
-     */
     private fun buildMexcAutofillUrl(sig: FlipSignal, marketType: String): String {
         val base = if (marketType == "SPOT") {
             "https://www.mexc.com/exchange/${sig.symbol}"
@@ -108,7 +104,7 @@ class TelegramNotifier {
         return try {
             client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string() ?: ""
-                val ok = resp.isSuccessful && raw.contains(""ok":true")
+                val ok = resp.isSuccessful && raw.contains("\"ok\":true")
                 if (ok) {
                     true to "Повідомлення доставлено в Telegram"
                 } else {
@@ -129,19 +125,12 @@ class TelegramNotifier {
         val p = sig.positionPlan
         val dirHint = if (sig.prepareSide == "LONG") "Очікуємо закол ЛОУ (Фліп LONG)" else "Очікуємо закол ХАЮ (Фліп SHORT)"
         val text = buildString {
-            append("🟡 <b>ПІДГОТОВКА НА ПК · ${esc(sig.symbol)}</b> (${esc(sig.timeframe)})
-")
-            append("⏳ $dirHint
-")
-            append("📍 Рівень ліквідності: <code>${fmtPrice(sig.sweepLevel)}</code> (за ${fmt(sig.distanceToSweepPct, 2)}%)
-")
-            append("💰 <b>План від депо $${fmt(p.depositUsdt, 0)}:</b>
-")
-            append("• Плече: <b>${p.recommendedLeverage}x Isolated</b> | Маржа: <b>$${fmt(p.marginUsdt, 2)}</b>
-")
-            append("• Позиція: <b>$${fmt(p.notionalUsdt, 2)}</b> (${fmt(p.qtyCoins, 4)} монет) | Ризик: -$${fmt(p.riskUsdt, 2)}
-
-")
+            append("🟡 <b>ПІДГОТОВКА НА ПК · ${esc(sig.symbol)}</b> (${esc(sig.timeframe)})\n")
+            append("⏳ $dirHint\n")
+            append("📍 Рівень ліквідності: <code>${fmtPrice(sig.sweepLevel)}</code> (за ${fmt(sig.distanceToSweepPct, 2)}%)\n")
+            append("💰 <b>План від депо \$${fmt(p.depositUsdt, 0)}:</b>\n")
+            append("• Плече: <b>${p.recommendedLeverage}x Isolated</b> | Маржа: <b>\$${fmt(p.marginUsdt, 2)}</b>\n")
+            append("• Позиція: <b>\$${fmt(p.notionalUsdt, 2)}</b> (${fmt(p.qtyCoins, 4)} монет) | Ризик: -\$${fmt(p.riskUsdt, 2)}\n\n")
             append("👉 <i>Натисни кнопку нижче на ПК — відкриється MEXC і заповняться поля!</i>")
         }
         return sendHtmlMessage(botToken, chatId, text, buildMexcButtons(sig, marketType))
@@ -156,38 +145,21 @@ class TelegramNotifier {
     ): Pair<Boolean, String> {
         val p = sig.positionPlan
         val dirIcon = if (sig.direction == "LONG") "🟢 <b>ФЛІП LONG ЗАРАЗ</b>" else "🔴 <b>ФЛІП SHORT ЗАРАЗ</b>"
-        val reasonsText = sig.reasons.take(4).joinToString("
-") { "• ${esc(it)}" }
+        val reasonsText = sig.reasons.take(4).joinToString("\n") { "• ${esc(it)}" }
         val text = buildString {
-            append("$dirIcon · <b>${esc(sig.symbol)}</b> (${esc(sig.timeframe)})
-")
-            append("⚡ Статус: <b>АКТУАЛЬНО</b> (дрейф ${fmt(sig.entryDriftPct, 2)}% · вік ${sig.signalAgeSec}с)
-")
-            append("🤖 ШІ: <b>${sig.aiScore}% (${esc(sig.grade)})</b> · BTC: <code>${esc(sig.btcCorrStatus)}</code>
-
-")
-            append("💼 <b>Розрахунок від депозиту $${fmt(p.depositUsdt, 0)}:</b>
-")
-            append("• Плече: <b>${p.recommendedLeverage}x Isolated</b> (макс. безпечне ${p.safeMaxLeverage}x)
-")
-            append("• Маржа (свої): <b>$${fmt(p.marginUsdt, 2)}</b> | Обсяг: <b>$${fmt(p.notionalUsdt, 2)}</b>
-")
-            append("• Кількість: <code>${fmt(p.qtyCoins, 5)}</code> | Ліквідація: <code>${fmtPrice(p.estLiqPrice)}</code>
-")
-            append("• Ризик SL: <b>-$${fmt(p.riskUsdt, 2)} (-${fmt(p.riskPct, 2)}%)</b> | Профіт TP2: <b>+$${fmt(p.profitTp2Usdt, 2)}</b>
-
-")
-            append("🎯 Вхід (Maker): <code>${fmtPrice(sig.entryPrice)}</code>
-")
-            append("🛑 Стоп (SL): <code>${fmtPrice(sig.stopLoss)}</code> (-${fmt(p.stopDistPct, 2)}%)
-")
-            append("✅ TP1 (BE): <code>${fmtPrice(sig.takeProfit1)}</code>
-")
-            append("🚀 TP2: <code>${fmtPrice(sig.takeProfit2)}</code> (+${fmt(sig.expectedMovePct, 2)}%)
-
-")
-            append("🔎 Причини:
-$reasonsText")
+            append("$dirIcon · <b>${esc(sig.symbol)}</b> (${esc(sig.timeframe)})\n")
+            append("⚡ Статус: <b>АКТУАЛЬНО</b> (дрейф ${fmt(sig.entryDriftPct, 2)}% · вік ${sig.signalAgeSec}с)\n")
+            append("🤖 ШІ: <b>${sig.aiScore}% (${esc(sig.grade)})</b> · BTC: <code>${esc(sig.btcCorrStatus)}</code>\n\n")
+            append("💼 <b>Розрахунок від депозиту \$${fmt(p.depositUsdt, 0)}:</b>\n")
+            append("• Плече: <b>${p.recommendedLeverage}x Isolated</b> (макс. безпечне ${p.safeMaxLeverage}x)\n")
+            append("• Маржа (свої): <b>\$${fmt(p.marginUsdt, 2)}</b> | Обсяг: <b>\$${fmt(p.notionalUsdt, 2)}</b>\n")
+            append("• Кількість: <code>${fmt(p.qtyCoins, 5)}</code> | Ліквідація: <code>${fmtPrice(p.estLiqPrice)}</code>\n")
+            append("• Ризик SL: <b>-\$${fmt(p.riskUsdt, 2)} (-${fmt(p.riskPct, 2)}%)</b> | Профіт TP2: <b>+\$${fmt(p.profitTp2Usdt, 2)}</b>\n\n")
+            append("🎯 Вхід (Maker): <code>${fmtPrice(sig.entryPrice)}</code>\n")
+            append("🛑 Стоп (SL): <code>${fmtPrice(sig.stopLoss)}</code> (-${fmt(p.stopDistPct, 2)}%)\n")
+            append("✅ TP1 (BE): <code>${fmtPrice(sig.takeProfit1)}</code>\n")
+            append("🚀 TP2: <code>${fmtPrice(sig.takeProfit2)}</code> (+${fmt(sig.expectedMovePct, 2)}%)\n\n")
+            append("🔎 Причини:\n$reasonsText")
         }
         return sendHtmlMessage(botToken, chatId, text, buildMexcButtons(sig, marketType))
     }
@@ -200,10 +172,8 @@ $reasonsText")
         direction: String,
         details: String
     ): Pair<Boolean, String> {
-        val text = "📌 <b>${esc(title)}</b>
-" +
-            "Пара: <b>${esc(symbol)}</b> (${esc(direction)})
-" +
+        val text = "📌 <b>${esc(title)}</b>\n" +
+            "Пара: <b>${esc(symbol)}</b> (${esc(direction)})\n" +
             esc(details)
         return sendHtmlMessage(botToken, chatId, text)
     }
@@ -224,26 +194,18 @@ $reasonsText")
         val radarLines = if (topRadar.isEmpty()) {
             "• Сканування пар триває..."
         } else {
-            topRadar.take(5).joinToString("
-") {
+            topRadar.take(5).joinToString("\n") {
                 val p = it.positionPlan
-                "• <b>${esc(it.symbol)}</b>: ${it.signalStage} ${it.direction} · AI ${it.aiScore}% · ${p.recommendedLeverage}x ($${fmt(p.marginUsdt, 0)} маржа)"
+                "• <b>${esc(it.symbol)}</b>: ${it.signalStage} ${it.direction} · AI ${it.aiScore}% · ${p.recommendedLeverage}x (\$${fmt(p.marginUsdt, 0)} маржа)"
             }
         }
         val text = buildString {
-            append("📊 <b>FlipPulse AI v${BuildConfig.VERSION_NAME} — Звіт</b>
-")
-            append("⚙️ Режим: <code>${esc(mode)}</code>
-")
-            append("₿ BTC-фільтр: <code>${esc(btcBias)}</code>
-")
-            append("📂 Відкритих позицій: <b>$activePositionsCount</b> | День: <b>${fmt(dailyPnlPct, 2)}%</b>
-")
-            append("🧠 ШІ: <b>$learned угод</b> · WR <b>${fmt(wr, 1)}%</b> · PF <b>${fmt(pf, 2)}</b>
-
-")
-            append("📡 <b>Живий радар:</b>
-$radarLines")
+            append("📊 <b>FlipPulse AI v${BuildConfig.VERSION_NAME} — Звіт</b>\n")
+            append("⚙️ Режим: <code>${esc(mode)}</code>\n")
+            append("₿ BTC-фільтр: <code>${esc(btcBias)}</code>\n")
+            append("📂 Відкритих позицій: <b>$activePositionsCount</b> | День: <b>${fmt(dailyPnlPct, 2)}%</b>\n")
+            append("🧠 ШІ: <b>$learned угод</b> · WR <b>${fmt(wr, 1)}%</b> · PF <b>${fmt(pf, 2)}</b>\n\n")
+            append("📡 <b>Живий радар:</b>\n$radarLines")
         }
         return sendHtmlMessage(botToken, chatId, text)
     }

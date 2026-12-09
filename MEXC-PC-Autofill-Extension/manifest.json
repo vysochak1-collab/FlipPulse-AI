@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FlipPulse AI — MEXC PC Autofill (0-Fee Safe)",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Безпечне автозаповнення Ціни, Обсягу, Плеча, SL та TP на MEXC Futures із FlipPulse AI (без автокліку ордерів — 0% ризику бану).",
   "permissions": ["storage"],
   "content_scripts": [

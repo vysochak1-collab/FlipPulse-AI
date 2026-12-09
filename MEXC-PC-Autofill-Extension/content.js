@@ -93,7 +93,7 @@
       const ctx = getFieldContextText(inp);
 
       // 1. Take Profit input
-      if (!tpDone && payload.tp && (ctx.includes("take profit") || ctx.includes("тейк") || ctx.includes("tp price") || /tp/.test(ctx))) {
+      if (!tpDone && payload.tp && (ctx.includes("take profit") || ctx.includes("тейк") || ctx.includes("tp price") || /\btp\b/.test(ctx))) {
         if (setNativeInputValue(inp, payload.tp)) {
           tpDone = true;
           filled.push("TP: " + payload.tp);
@@ -102,7 +102,7 @@
       }
 
       // 2. Stop Loss input
-      if (!slDone && payload.sl && (ctx.includes("stop loss") || ctx.includes("стоп") || ctx.includes("sl price") || /sl/.test(ctx))) {
+      if (!slDone && payload.sl && (ctx.includes("stop loss") || ctx.includes("стоп") || ctx.includes("sl price") || /\bsl\b/.test(ctx))) {
         if (setNativeInputValue(inp, payload.sl)) {
           slDone = true;
           filled.push("SL: " + payload.sl);
