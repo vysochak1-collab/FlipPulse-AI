@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FlipPulse AI v1.6 — PC FlipDesk (Калькулятор Депозиту + Автозаповнення MEXC 0%)</title>
+<style>
+  :root {
+    --bg: #090d16; --card: #111827; --card2: #172033; --border: #1f2b42;
+    --text: #e5edf8; --muted: #8a9bb5; --green: #10b981; --red: #ef4444;
+    --amber: #f59e0b; --cyan: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: "Segoe UI", Roboto, sans-serif; padding: 16px; }
+  .top {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 12px;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .calc-bar {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;
+    background: #0d1729; border: 1px solid #1e3a5f; border-radius: 12px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .calc-field label { display: block; font-size: 10px; color: var(--muted); text-transform: uppercase; margin-bottom: 3px; font-weight: 700; }
+  input[type="text"], input[type="number"] {
+    background: #0b1120; border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px; font-weight: 700;
+  }
+  input[type="text"] { width: 210px; }
+  input[type="number"] { width: 115px; }
+  button {
+    border: none; border-radius: 8px; padding: 8px 13px; font-weight: 700;
+    cursor: pointer; color: #fff; background: #059669; font-size: 12px;
+  }
+  button.warn { background: #d97706; }
+  button.dark { background: #1e293b; border: 1px solid var(--border); color: var(--text); }
+  button.copy { background: #0f172a; border: 1px solid #334155; color: #cbd5e1; padding: 5px 8px; font-size: 11px; }
+  .tip {
+    background: rgba(16,185,129,0.08); border: 1px solid rgba(16,185,129,0.35);
+    border-radius: 10px; padding: 10px 12px; margin-bottom: 14px; font-size: 12px; color: #d1fae5; line-height: 1.45;
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 13px; transition: all 0.2s; }
+  .card.prep { border: 2px solid var(--amber); background: rgba(245,158,11,0.10); box-shadow: 0 0 18px rgba(245,158,11,0.18); }
+  .card.enter { border: 2px solid var(--green); background: rgba(16,185,129,0.14); box-shadow: 0 0 22px rgba(16,185,129,0.25); }
+  .card.late { border-color: var(--red); opacity: 0.65; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .pill { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 99px; background: var(--card2); color: var(--cyan); }
+  .pill.fresh { background: rgba(16,185,129,0.2); color: #34d399; }
+  .pill.prep { background: rgba(245,158,11,0.2); color: #fbbf24; }
+  .pill.late { background: rgba(239,68,68,0.2); color: #f87171; }
+  .plan-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 9px 0;
+    background: rgba(16,185,129,0.08); border: 1px solid rgba(16,185,129,0.35);
+    border-radius: 9px; padding: 8px; font-family: monospace;
+  }
+  .plan-item { text-align: center; }
+  .plan-item span { display: block; font-size: 9px; color: var(--muted); text-transform: uppercase; }
+  .plan-item b { font-size: 13px; }
+  .lvls { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 8px 0; font-family: monospace; font-size: 12px; }
+  .lvl { background: #090d16; padding: 7px 6px; border-radius: 8px; text-align: center; }
+  .lvl span { display: block; color: var(--muted); font-size: 10px; }
+  .reasons { margin: 6px 0 10px; padding-left: 16px; font-size: 11px; color: #cbd5e1; }
+  .btnbar { display: flex; gap: 6px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="top">
+  <div>
+    <h2 style="margin:0;">⚡ FlipPulse AI v1.6 — PC FlipDesk</h2>
+    <div id="statusLine" style="color:var(--muted);font-size:12px;margin-top:3px;">Підключення до телефону...</div>
+  </div>
+  <div class="controls">
+    <input id="phoneUrl" type="text" placeholder="http://192.168.1.50:8787" />
+    <button class="dark" onclick="saveBridgeUrl()">Підключити</button>
+    <label style="font-size:12px;"><input id="autoOpen" type="checkbox" checked /> Авто-вкладка MEXC при ПІДГОТОВЦІ</label>
+    <label style="font-size:12px;"><input id="soundOn" type="checkbox" checked /> Звук + Голос</label>
+    <button class="dark" onclick="testAlert()">Тест автозаповнення</button>
+  </div>
+</div>
+
+<!-- LIVE DEPOSIT -> POSITION SIZE & SAFE LEVERAGE CALCULATOR -->
+<div class="calc-bar">
+  <div class="calc-field">
+    <label>Мій депозит (USDT)</label>
+    <input id="pcDepo" type="number" step="10" value="500" oninput="saveCalcPrefs()" />
+  </div>
+  <div class="calc-field">
+    <label>Ризик на фліп (%)</label>
+    <input id="pcRiskPct" type="number" step="0.25" value="2.0" oninput="saveCalcPrefs()" />
+  </div>
+  <div class="calc-field">
+    <label>Макс. плече (x)</label>
+    <input id="pcMaxLev" type="number" min="1" max="50" value="20" oninput="saveCalcPrefs()" />
+  </div>
+  <div class="calc-field">
+    <label>Макс. маржа (% депо)</label>
+    <input id="pcMaxMargin" type="number" min="5" max="80" value="25" oninput="saveCalcPrefs()" />
+  </div>
+  <div style="flex:1;font-size:12px;color:#93c5fd;min-width:220px;">
+    <b id="calcSummary">Ризик на 1 угоду: $10.00 | Макс. маржа: $125.00</b><br>
+    <span style="font-size:11px;color:var(--muted);">Плече підбирається автоматично так, щоб ліквідація була мінімум у 2.2× далі за стоп-лосс!</span>
+  </div>
+</div>
+
+<div class="tip">
+  <b>Автозаповнення форми MEXC (0% комісії, 0% ризику бану):</b>
+  Встанови розширення з папки <code>MEXC-PC-Autofill-Extension</code> у Chrome/Edge (15 секунд). При кліку <b>«Відкрити + Автозаповнити MEXC»</b> (або при авто-відкритті на <b>ПІДГОТОВЦІ</b>) параметри передаються через локальний <code>#hash</code> (не летить на сервер MEXC!), і форма на MEXC сама заповнює <b>Ціну, Обсяг/Маржу, SL, TP та підказує плече</b>. Тобі залишається лише перевірити і натиснути Open Long/Short!
+</div>
+
+<div id="grid" class="grid"></div>
+
+<script>
+const isServedByPhone = location.protocol.startsWith('http') && location.port === '8787';
+const urlInput = document.getElementById('phoneUrl');
+urlInput.value = isServedByPhone ? location.origin : (localStorage.getItem('fp_bridge_url') || 'http://192.168.0.100:8787');
+
+// Restore saved PC calculator preferences
+if (localStorage.getItem('fp_pc_depo')) document.getElementById('pcDepo').value = localStorage.getItem('fp_pc_depo');
+if (localStorage.getItem('fp_pc_risk')) document.getElementById('pcRiskPct').value = localStorage.getItem('fp_pc_risk');
+if (localStorage.getItem('fp_pc_lev')) document.getElementById('pcMaxLev').value = localStorage.getItem('fp_pc_lev');
+if (localStorage.getItem('fp_pc_margin')) document.getElementById('pcMaxMargin').value = localStorage.getItem('fp_pc_margin');
+
+let mexcWin = null;
+let alerted = {};
+let lastState = null;
+
+function saveBridgeUrl() {
+  localStorage.setItem('fp_bridge_url', urlInput.value.trim().replace(/\/$/, ''));
+  poll();
+}
+
+function saveCalcPrefs() {
+  const d = parseFloat(document.getElementById('pcDepo').value) || 500;
+  const r = parseFloat(document.getElementById('pcRiskPct').value) || 2.0;
+  const l = parseInt(document.getElementById('pcMaxLev').value, 10) || 20;
+  const m = parseFloat(document.getElementById('pcMaxMargin').value) || 25;
+  localStorage.setItem('fp_pc_depo', d);
+  localStorage.setItem('fp_pc_risk', r);
+  localStorage.setItem('fp_pc_lev', l);
+  localStorage.setItem('fp_pc_margin', m);
+  document.getElementById('calcSummary').textContent =
+    'Ризик на 1 угоду: $' + (d * r / 100).toFixed(2) + ' (' + r + '%) | Макс. маржа: $' + (d * m / 100).toFixed(2) + ' (' + m + '%)';
+  if (lastState) renderRadar(lastState);
+}
+
+function calcPlanLocal(entry, sl, tp1, tp2, isLong) {
+  const deposit = Math.max(10, parseFloat(document.getElementById('pcDepo').value) || 500);
+  const rPct = Math.min(10, Math.max(0.25, parseFloat(document.getElementById('pcRiskPct').value) || 2.0));
+  const maxLevCap = Math.min(50, Math.max(1, parseInt(document.getElementById('pcMaxLev').value, 10) || 20));
+  const marginCapPct = Math.min(80, Math.max(5, parseFloat(document.getElementById('pcMaxMargin').value) || 25));
+
+  if (!entry || !sl || entry <= 0) {
+    return { depositUsdt: deposit, riskPct: rPct, riskUsdt: 0, marginUsdt: 0, notionalUsdt: 0, qtyCoins: 0, recommendedLeverage: 5, safeMaxLeverage: maxLevCap, stopDistPct: 0, profitTp2Usdt: 0, estLiqPrice: 0, liqSafe: true };
+  }
+  const rawStopPct = (Math.abs(entry - sl) / entry) * 100;
+  const stopDistPct = rawStopPct < 0.05 ? 0.25 : rawStopPct;
+  const effStopPct = stopDistPct + 0.04;
+  const targetRisk = deposit * (rPct / 100);
+  const idealNotional = targetRisk / (effStopPct / 100);
+  const liqSafeLev = Math.floor(100 / (stopDistPct * 2.2 + 0.6));
+  const safeMaxLev = Math.max(1, Math.min(maxLevCap, liqSafeLev));
+  const targetMargin = deposit * (marginCapPct / 100);
+  const neededLev = Math.ceil(idealNotional / Math.max(1, targetMargin));
+  const recLev = Math.min(safeMaxLev, Math.max(Math.min(2, safeMaxLev), neededLev));
+  const finalNotional = Math.max(5, Math.min(idealNotional, targetMargin * recLev));
+  const marginUsdt = finalNotional / recLev;
+  const qtyCoins = finalNotional / entry;
+  const actualRisk = finalNotional * (effStopPct / 100);
+  const actualRiskPct = (actualRisk / deposit) * 100;
+  const tp2Move = (Math.abs(tp2 - entry) / entry) * 100;
+  const profitTp2 = finalNotional * (tp2Move / 100);
+  const liqFrac = Math.max(0.01, (1 / recLev) - 0.005);
+  const estLiq = isLong ? entry * (1 - liqFrac) : entry * (1 + liqFrac);
+  const liqSafe = isLong ? estLiq < sl : estLiq > sl;
+  return {
+    depositUsdt: deposit, riskPct: actualRiskPct, riskUsdt: actualRisk,
+    marginUsdt: marginUsdt, notionalUsdt: finalNotional, qtyCoins: qtyCoins,
+    recommendedLeverage: recLev, safeMaxLeverage: safeMaxLev, stopDistPct: stopDistPct,
+    profitTp2Usdt: profitTp2, estLiqPrice: estLiq, liqSafe: liqSafe
+  };
+}
+
+function fmt(p) {
+  if (!p || isNaN(p)) return '--';
+  if (p >= 1000) return Number(p).toFixed(2);
+  if (p >= 10) return Number(p).toFixed(3);
+  if (p >= 1) return Number(p).toFixed(4);
+  return Number(p).toFixed(6);
+}
+
+function buildAutofillUrl(sym, dir, stage, entry, sl, tp2, plan) {
+  const params = new URLSearchParams({
+    fp_sym: sym,
+    fp_dir: dir || 'LONG',
+    fp_stage: stage || 'ENTER',
+    fp_entry: fmt(entry),
+    fp_sl: fmt(sl),
+    fp_tp: fmt(tp2),
+    fp_margin: plan.marginUsdt.toFixed(2),
+    fp_usdt: plan.notionalUsdt.toFixed(2),
+    fp_qty: plan.qtyCoins.toFixed(5),
+    fp_lev: String(plan.recommendedLeverage),
+    fp_risk: plan.riskUsdt.toFixed(2),
+    fp_ts: String(Date.now())
+  });
+  return 'https://futures.mexc.com/exchange/' + sym + '#' + params.toString();
+}
+
+function openMexcWithPlan(sym, dir, stage, entry, sl, tp2, plan) {
+  const url = buildAutofillUrl(sym, dir, stage, entry, sl, tp2, plan);
+  mexcWin = window.open(url, 'MEXC_FLIP_TAB');
+  if (mexcWin) mexcWin.focus();
+}
+
+function copyVal(v, btn) {
+  navigator.clipboard.writeText(String(v));
+  const old = btn.textContent;
+  btn.textContent = '✓ OK';
+  setTimeout(() => btn.textContent = old, 900);
+}
+
+function beep(freq, dur) {
+  if (!document.getElementById('soundOn').checked) return;
+  try {
+    const a = new (window.AudioContext || window.webkitAudioContext)();
+    const o = a.createOscillator(); const g = a.createGain();
+    o.type = 'triangle'; o.frequency.value = freq; o.connect(g); g.connect(a.destination);
+    o.start(); g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur); o.stop(a.currentTime + dur);
+  } catch (e) {}
+}
+
+function speak(text) {
+  if (!document.getElementById('soundOn').checked) return;
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'uk-UA'; u.rate = 1.08; speechSynthesis.speak(u);
+  } catch (e) {}
+}
+
+function testAlert() {
+  beep(880, 0.25);
+  speak('Тест автозаповнення Мекс. Відкриваю біткоїн.');
+  const samplePlan = calcPlanLocal(96000, 95520, 96576, 96960, true);
+  openMexcWithPlan('BTC_USDT', 'LONG', 'ENTER', 96000, 95520, 96960, samplePlan);
+}
+
+function renderRadar(s) {
+  const radar = s.radar || [];
+  const now = Date.now();
+  window._cardPlans = {};
+  document.getElementById('grid').innerHTML = radar.map(x => {
+    const stage = x.signalStage || 'SCAN';
+    const fresh = x.freshnessStatus || 'WAIT';
+    const effDir = x.direction !== 'NEUTRAL' ? x.direction : (x.prepareSide || 'LONG');
+    const isLong = effDir !== 'SHORT';
+    const plan = calcPlanLocal(x.entryPrice, x.stopLoss, x.takeProfit1, x.takeProfit2, isLong);
+    window._cardPlans[x.symbol] = { x, effDir, stage, plan };
+
+    const cls = (stage === 'ENTER' && fresh === 'FRESH') ? 'enter' : (stage === 'PREPARE' ? 'prep' : (fresh === 'LATE_CHASE' || fresh === 'EXPIRED' ? 'late' : ''));
+    const pillCls = fresh === 'FRESH' ? 'fresh' : (stage === 'PREPARE' ? 'prep' : (fresh === 'LATE_CHASE' || fresh === 'EXPIRED' ? 'late' : ''));
+    const badgeTxt = fresh === 'FRESH' ? '🟢 АКТУАЛЬНО · ВХІД' : (stage === 'PREPARE' ? '🟡 ПІДГОТОВКА НА ПК' : (fresh === 'LATE_CHASE' ? '🔴 ЦІНА ВТЕКЛА' : (fresh === 'EXPIRED' ? '🔴 ЗАСТАРІЛО' : 'Сканування')));
+
+    const key = x.symbol + '_' + stage;
+    if ((stage === 'PREPARE' || (stage === 'ENTER' && fresh === 'FRESH')) && (!alerted[key] || now - alerted[key] > 75000)) {
+      alerted[key] = now;
+      const shortSym = x.symbol.replace('_USDT', '');
+      if (stage === 'PREPARE') {
+        beep(620, 0.22);
+        speak('Підготовка! ' + shortSym + ' ' + (isLong ? 'лонг' : 'шорт') + ', плече ' + plan.recommendedLeverage);
+        if (document.getElementById('autoOpen').checked) openMexcWithPlan(x.symbol, effDir, stage, x.entryPrice, x.stopLoss, x.takeProfit2, plan);
+      } else {
+        beep(1040, 0.35);
+        speak('Фліп ' + (isLong ? 'лонг' : 'шорт') + ' ' + shortSym + ' зараз! Маржа ' + Math.round(plan.marginUsdt) + ' доларів, плече ' + plan.recommendedLeverage);
+        if (document.getElementById('autoOpen').checked) openMexcWithPlan(x.symbol, effDir, stage, x.entryPrice, x.stopLoss, x.takeProfit2, plan);
+      }
+    }
+
+    return '<div class="card ' + cls + '">' +
+      '<div class="row"><b style="font-size:15px;">' + x.symbol + ' · ' + effDir + '</b><span class="pill ' + pillCls + '">' + badgeTxt + '</span></div>' +
+      '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">Ціна: <b>' + fmt(x.livePrice) + '</b> · ШІ: <b>' + (x.aiScore || 0) + '%</b> · Дрейф: <b>' + Number(x.entryDriftPct || 0).toFixed(2) + '%</b> · Вік: <b>' + (x.signalAgeSec || 0) + 'с</b></div>' +
+      '<div class="plan-grid">' +
+        '<div class="plan-item"><span>ПЛЕЧЕ (ISO)</span><b style="color:var(--amber);font-size:15px;">' + plan.recommendedLeverage + 'x</b></div>' +
+        '<div class="plan-item"><span>МАРЖА (СВОЇ)</span><b style="color:var(--cyan);">$' + plan.marginUsdt.toFixed(2) + '</b></div>' +
+        '<div class="plan-item"><span>ПОЗИЦІЯ (USDT)</span><b>$' + plan.notionalUsdt.toFixed(1) + '</b></div>' +
+        '<div class="plan-item"><span>РИЗИК SL</span><b style="color:#f87171;">-$' + plan.riskUsdt.toFixed(2) + '</b></div>' +
+        '<div class="plan-item"><span>ПРОФІТ TP2</span><b style="color:#34d399;">+$' + plan.profitTp2Usdt.toFixed(2) + '</b></div>' +
+        '<div class="plan-item"><span>ЛІКВІДАЦІЯ</span><b style="color:' + (plan.liqSafe ? '#34d399' : '#ef4444') + ';">' + fmt(plan.estLiqPrice) + '</b></div>' +
+      '</div>' +
+      '<div class="lvls">' +
+        '<div class="lvl"><span>Вхід Maker</span><b>' + fmt(x.entryPrice) + '</b></div>' +
+        '<div class="lvl" style="color:#f87171;"><span>Стоп SL (-' + plan.stopDistPct.toFixed(2) + '%)</span><b>' + fmt(x.stopLoss) + '</b></div>' +
+        '<div class="lvl" style="color:#34d399;"><span>Ціль TP2</span><b>' + fmt(x.takeProfit2) + '</b></div>' +
+      '</div>' +
+      '<ul class="reasons">' + (x.reasons || []).slice(0, 3).map(r => '<li>' + r + '</li>').join('') + '</ul>' +
+      '<div class="btnbar">' +
+        '<button class="' + (stage === 'PREPARE' ? 'warn' : '') + '" onclick="triggerCardOpen('' + x.symbol + '')">⚡ Відкрити + Автозаповнити MEXC</button>' +
+        '<button class="copy" onclick="copyVal('' + plan.notionalUsdt.toFixed(1) + '', this)">USDT</button>' +
+        '<button class="copy" onclick="copyVal('' + fmt(x.stopLoss) + '', this)">SL</button>' +
+        '<button class="copy" onclick="copyVal('' + fmt(x.takeProfit2) + '', this)">TP</button>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function triggerCardOpen(sym) {
+  const item = window._cardPlans && window._cardPlans[sym];
+  if (!item) return;
+  openMexcWithPlan(sym, item.effDir, item.stage, item.x.entryPrice, item.x.stopLoss, item.x.takeProfit2, item.plan);
+}
+
+async function poll() {
+  const base = isServedByPhone ? '' : urlInput.value.trim().replace(/\/$/, '');
+  try {
+    const resp = await fetch(base + '/api/state', { cache: 'no-store' });
+    const s = await resp.json();
+    lastState = s;
+    const btc = s.btcContext || {};
+    document.getElementById('statusLine').textContent =
+      'Зʼєднано (v' + (s.appVersion || '1.5') + ') · WS: ' + (s.wsConnected ? 'LIVE' : 'REST') +
+      ' · BTC: ' + (btc.bias || 'NEUTRAL') + ' (' + Number(btc.movePct5Bars || 0).toFixed(2) + '%) · ' + (s.botStage || '');
+    renderRadar(s);
+  } catch (e) {
+    document.getElementById('statusLine').textContent = 'Немає звʼязку з ' + (base || location.origin) + ' — перевір Wi-Fi або використовуй кнопки Telegram.';
+  }
+}
+
+saveCalcPrefs();
+setInterval(poll, 1000);
+poll();
+</script>
+</body>
+</html>

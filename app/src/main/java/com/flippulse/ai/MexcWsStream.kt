@@ -1,0 +1,232 @@
+package com.flippulse.ai
+
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+
+data class LiveTick(
+    val symbol: String,
+    val lastPrice: Double,
+    val holdVol: Double,
+    val fundingRate: Double,
+    val volume24: Double,
+    val amount24: Double,
+    val hasFullOiData: Boolean,
+    val updatedAtMs: Long
+)
+
+class MexcWsStream(
+    private val onTick: (LiveTick) -> Unit,
+    private val onStatus: (Boolean, String) -> Unit
+) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private var pingTask: ScheduledFuture<*>? = null
+    private var webSocket: WebSocket? = null
+
+    @Volatile
+    var isConnected: Boolean = false
+    @Volatile
+    var lastMessageAtMs: Long = 0L
+    @Volatile
+    private var stopped: Boolean = false
+    @Volatile
+    private var watchSet: Set<String> = emptySet()
+
+    val liveTicks = ConcurrentHashMap<String, LiveTick>()
+    private val subscribedSingleTickers = ConcurrentHashMap.newKeySet<String>()
+
+    fun updateWatchlist(symbols: Collection<String>) {
+        val next = symbols.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toMutableSet()
+        next.add("BTC_USDT")
+        watchSet = next
+        val ws = webSocket
+        if (isConnected && ws != null) {
+            subscribeMissingSingleTickers(ws)
+        }
+    }
+
+    private fun subscribeMissingSingleTickers(ws: WebSocket) {
+        for (sym in watchSet) {
+            if (subscribedSingleTickers.add(sym)) {
+                try {
+                    ws.send("""{"method":"sub.ticker","param":{"symbol":"$sym"},"gzip":false}""")
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun start() {
+        stopped = false
+        connect()
+    }
+
+    fun stop() {
+        stopped = true
+        isConnected = false
+        pingTask?.cancel(true)
+        subscribedSingleTickers.clear()
+        try {
+            webSocket?.close(1000, "Stopped")
+        } catch (_: Exception) {
+        }
+        webSocket = null
+        scheduler.shutdownNow()
+    }
+
+    private fun connect() {
+        if (stopped) return
+        val req = Request.Builder()
+            .url("wss://contract.mexc.com/edge")
+            .header("User-Agent", "FlipPulseAI/1.6")
+            .build()
+
+        webSocket = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, response: Response) {
+                isConnected = true
+                lastMessageAtMs = System.currentTimeMillis()
+                subscribedSingleTickers.clear()
+                onStatus(true, "MEXC WebSocket підключено (sub.ticker + OI/Funding)")
+                // Request plaintext JSON explicitly (MEXC default may gzip binary frames)
+                ws.send("""{"method":"sub.tickers","param":{},"gzip":false}""")
+                // Subscribe per-coin single ticker channel to receive REAL holdVol (OI), fundingRate & amount24!
+                subscribeMissingSingleTickers(ws)
+                startPing(ws)
+            }
+
+            override fun onMessage(ws: WebSocket, text: String) {
+                processRawJson(text)
+            }
+
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                val decoded = try {
+                    GZIPInputStream(ByteArrayInputStream(bytes.toByteArray())).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                } catch (_: Exception) {
+                    bytes.utf8()
+                }
+                processRawJson(decoded)
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                isConnected = false
+                pingTask?.cancel(true)
+                subscribedSingleTickers.clear()
+                onStatus(false, "WebSocket перепідключення: ${t.message?.take(50) ?: "мережа"}")
+                scheduleReconnect()
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                isConnected = false
+                pingTask?.cancel(true)
+                subscribedSingleTickers.clear()
+                if (!stopped) scheduleReconnect()
+            }
+        })
+    }
+
+    private fun processRawJson(text: String) {
+        lastMessageAtMs = System.currentTimeMillis()
+        try {
+            val obj = JSONObject(text)
+            val channel = obj.optString("channel", "")
+            val now = System.currentTimeMillis()
+
+            // 1. Single-symbol ticker push (CONTAINS real holdVol, fundingRate, amount24!)
+            if (channel == "push.ticker") {
+                val item = obj.optJSONObject("data") ?: return
+                val sym = item.optString("symbol", "")
+                if (sym.isEmpty()) return
+                val lp = item.optDouble("lastPrice", 0.0)
+                if (!lp.isFinite() || lp <= 0.0) return
+                val hv = item.optDouble("holdVol", 0.0).takeIf { it.isFinite() } ?: 0.0
+                val fr = item.optDouble("fundingRate", 0.0).takeIf { it.isFinite() } ?: 0.0
+                val amt = item.optDouble("amount24", 0.0).takeIf { it.isFinite() } ?: 0.0
+                val vol = item.optDouble("volume24", 0.0).takeIf { it.isFinite() } ?: 0.0
+                val tick = LiveTick(
+                    symbol = sym,
+                    lastPrice = lp,
+                    holdVol = hv,
+                    fundingRate = fr,
+                    volume24 = vol,
+                    amount24 = amt,
+                    hasFullOiData = hv > 0.0 && amt > 0.0,
+                    updatedAtMs = now
+                )
+                liveTicks[sym] = tick
+                onTick(tick)
+                return
+            }
+
+            // 2. All-tickers broadcast (does NOT include holdVol/fundingRate — NEVER overwrite existing OI with 0!)
+            if (channel == "push.tickers") {
+                val arr = obj.optJSONArray("data") ?: return
+                val watch = watchSet
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val sym = item.optString("symbol", "")
+                    if (sym.isEmpty()) continue
+                    if (watch.isNotEmpty() && sym !in watch && sym != "BTC_USDT") continue
+                    val lp = item.optDouble("lastPrice", 0.0)
+                    if (!lp.isFinite() || lp <= 0.0) continue
+
+                    val prev = liveTicks[sym]
+                    val hvRaw = item.optDouble("holdVol", Double.NaN)
+                    val frRaw = item.optDouble("fundingRate", Double.NaN)
+                    val amtRaw = item.optDouble("amount24", Double.NaN)
+
+                    val hv = if (hvRaw.isFinite() && hvRaw > 0.0) hvRaw else (prev?.holdVol ?: 0.0)
+                    val fr = if (frRaw.isFinite()) frRaw else (prev?.fundingRate ?: 0.0)
+                    val amt = if (amtRaw.isFinite() && amtRaw > 0.0) amtRaw else (prev?.amount24 ?: 0.0)
+
+                    val tick = LiveTick(
+                        symbol = sym,
+                        lastPrice = lp,
+                        holdVol = hv,
+                        fundingRate = fr,
+                        volume24 = item.optDouble("volume24", prev?.volume24 ?: 0.0).takeIf { it.isFinite() } ?: 0.0,
+                        amount24 = amt,
+                        hasFullOiData = hv > 0.0 && amt > 0.0,
+                        updatedAtMs = now
+                    )
+                    liveTicks[sym] = tick
+                    onTick(tick)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startPing(ws: WebSocket) {
+        pingTask?.cancel(true)
+        pingTask = scheduler.scheduleAtFixedRate({
+            try {
+                if (isConnected) {
+                    ws.send("""{"method":"ping"}""")
+                }
+            } catch (_: Exception) {
+            }
+        }, 15, 15, TimeUnit.SECONDS)
+    }
+
+    private fun scheduleReconnect() {
+        if (stopped || scheduler.isShutdown) return
+        scheduler.schedule({
+            if (!stopped) connect()
+        }, 4, TimeUnit.SECONDS)
+    }
+}
