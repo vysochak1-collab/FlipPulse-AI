@@ -1,0 +1,78 @@
+name: Build & Release FlipPulse AI APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Тег релізу (необовʼязково, напр. v1.6.1; якщо порожньо — береться versionName)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Опис змін для оновлення на телефоні'
+        required: false
+        default: 'Автоматична збірка FlipPulse AI для оновлення прямо на телефоні.'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle 8.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Extract App Version
+        id: ver
+        run: |
+          VER_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+          if [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${VER_NAME}"
+          fi
+          echo "version=${VER_NAME}" >> $GITHUB_OUTPUT
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+          echo "Detected version=${VER_NAME}, tag=${TAG}"
+
+      - name: Build Signed OTA APK
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Prepare APK Asset
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/FlipPulse-AI-${{ steps.ver.outputs.tag }}.apk"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlipPulse-AI-${{ steps.ver.outputs.tag }}-APK
+          path: dist/FlipPulse-AI-${{ steps.ver.outputs.tag }}.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release (for Phone OTA Auto-Update)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "FlipPulse AI ${{ steps.ver.outputs.tag }}"
+          body: |
+            ${{ github.event.inputs.release_notes || 'Нова збірка FlipPulse AI (OTA-підпис збережено — оновлюйте прямо на телефоні без видалення даних).' }}
+          files: dist/FlipPulse-AI-${{ steps.ver.outputs.tag }}.apk
+          make_latest: true
+          prerelease: false
