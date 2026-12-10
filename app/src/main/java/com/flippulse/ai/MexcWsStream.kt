@@ -56,18 +56,23 @@ class MexcWsStream(
         watchSet = next
         val ws = webSocket
         if (isConnected && ws != null) {
-            subscribeMissingSingleTickers(ws)
+            subscribeMissingSingleTickersPaced(ws)
         }
     }
 
-    private fun subscribeMissingSingleTickers(ws: WebSocket) {
-        for (sym in watchSet) {
-            if (subscribedSingleTickers.add(sym)) {
-                try {
-                    ws.send("""{"method":"sub.ticker","param":{"symbol":"$sym"},"gzip":false}""")
-                } catch (_: Exception) {
+    private fun subscribeMissingSingleTickersPaced(ws: WebSocket) {
+        val missing = watchSet.filter { !subscribedSingleTickers.contains(it) }
+        if (missing.isEmpty() || scheduler.isShutdown) return
+        // Pace 30+ subscriptions 110ms apart so MEXC edge WS accepts every symbol cleanly
+        missing.forEachIndexed { idx, sym ->
+            scheduler.schedule({
+                if (!stopped && isConnected && webSocket === ws && subscribedSingleTickers.add(sym)) {
+                    try {
+                        ws.send("""{"method":"sub.ticker","param":{"symbol":"$sym"},"gzip":false}""")
+                    } catch (_: Exception) {
+                    }
                 }
-            }
+            }, (idx * 110L) + 150L, TimeUnit.MILLISECONDS)
         }
     }
 
@@ -93,7 +98,7 @@ class MexcWsStream(
         if (stopped) return
         val req = Request.Builder()
             .url("wss://contract.mexc.com/edge")
-            .header("User-Agent", "FlipPulseAI/1.6")
+            .header("User-Agent", "FlipPulseAI/1.7")
             .build()
 
         webSocket = client.newWebSocket(req, object : WebSocketListener() {
@@ -101,11 +106,9 @@ class MexcWsStream(
                 isConnected = true
                 lastMessageAtMs = System.currentTimeMillis()
                 subscribedSingleTickers.clear()
-                onStatus(true, "MEXC WebSocket підключено (sub.ticker + OI/Funding)")
-                // Request plaintext JSON explicitly (MEXC default may gzip binary frames)
+                onStatus(true, "MEXC WebSocket підключено (${watchSet.size} пар · живий OI/Funding)")
                 ws.send("""{"method":"sub.tickers","param":{},"gzip":false}""")
-                // Subscribe per-coin single ticker channel to receive REAL holdVol (OI), fundingRate & amount24!
-                subscribeMissingSingleTickers(ws)
+                subscribeMissingSingleTickersPaced(ws)
                 startPing(ws)
             }
 
@@ -146,7 +149,6 @@ class MexcWsStream(
             val channel = obj.optString("channel", "")
             val now = System.currentTimeMillis()
 
-            // 1. Single-symbol ticker push (CONTAINS real holdVol, fundingRate, amount24!)
             if (channel == "push.ticker") {
                 val item = obj.optJSONObject("data") ?: return
                 val sym = item.optString("symbol", "")
@@ -172,7 +174,6 @@ class MexcWsStream(
                 return
             }
 
-            // 2. All-tickers broadcast (does NOT include holdVol/fundingRate — NEVER overwrite existing OI with 0!)
             if (channel == "push.tickers") {
                 val arr = obj.optJSONArray("data") ?: return
                 val watch = watchSet

@@ -1,14 +1,32 @@
+#fp-toggle-fab {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 999998;
+  background: #0b1120;
+  color: #10b981;
+  border: 2px solid #10b981;
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+#fp-toggle-fab:hover { background: #111c33; }
+
 #flippulse-hud {
   position: fixed;
   right: 16px;
   bottom: 16px;
   z-index: 999999;
-  width: 318px;
+  width: 336px;
   background: #0b1120;
   color: #e5edf8;
   border: 2px solid #10b981;
   border-radius: 14px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 12px;
   overflow: hidden;
@@ -22,13 +40,25 @@
   padding: 9px 11px;
   background: #111827;
   border-bottom: 1px solid #1f2b42;
-  cursor: move;
 }
 #flippulse-hud .fp-title { font-weight: 800; font-size: 13px; }
 #flippulse-hud .fp-close {
-  background: transparent; border: none; color: #94a3b8; font-size: 16px; cursor: pointer; padding: 0 4px;
+  background: transparent; border: none; color: #94a3b8; font-size: 17px; cursor: pointer; padding: 0 4px;
 }
 #flippulse-hud .fp-body { padding: 10px 11px; }
+#flippulse-hud .fp-bridge-row {
+  display: flex; gap: 5px; margin-bottom: 8px;
+}
+#flippulse-hud .fp-input {
+  flex: 1;
+  background: #090d16;
+  color: #e5edf8;
+  border: 1px solid #1f2b42;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 11px;
+  outline: none;
+}
 #flippulse-hud .fp-grid {
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px;
 }
@@ -48,7 +78,7 @@
   font-size: 11px; cursor: pointer; color: #fff; background: #059669;
 }
 #flippulse-hud .fp-btn.amber { background: #d97706; }
-#flippulse-hud .fp-btn.dark { background: #1e293b; border: 1px solid #334155; color: #e2e8f0; }
+#flippulse-hud .fp-btn.dark { background: #1e293b; border: 1px solid #334155; color: #e2e8f0; flex: 0 0 auto; }
 #flippulse-hud .fp-safe {
   margin-top: 6px; font-size: 10px; color: #94a3b8; text-align: center;
 }

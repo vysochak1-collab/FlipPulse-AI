@@ -193,6 +193,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun autoLoadZeroFeeWatchlist(): String {
+            val svc = FlipMonitorService.instance ?: return JSONObject().apply {
+                put("ok", false)
+                put("msg", "Сервіс ще не запущений")
+            }.toString()
+            val (ok, msg) = svc.autoLoadZeroFeeWatchlist()
+            return JSONObject().apply {
+                put("ok", ok)
+                put("msg", msg)
+            }.toString()
+        }
+
+        @JavascriptInterface
         fun resetKillSwitch(): Boolean {
             FlipMonitorService.instance?.resetKillSwitch()
             return true

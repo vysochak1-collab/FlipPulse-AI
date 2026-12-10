@@ -154,7 +154,7 @@ class SecureKeyStore(context: Context) {
             put("marketType", "FUTURES")
             put("activeSymbol", "BTC_USDT")
             put("timeframe", "Min5")
-            put("watchlist", "BTC_USDT,ETH_USDT,SOL_USDT,HYPE_USDT,XRP_USDT,DOGE_USDT,SUI_USDT")
+            put("watchlist", "BTC_USDT,ETH_USDT,SOL_USDT,BNB_USDT,XRP_USDT,DOGE_USDT,ADA_USDT,AVAX_USDT,SUI_USDT,LINK_USDT,DOT_USDT,LTC_USDT,BCH_USDT,NEAR_USDT,APT_USDT,TON_USDT,TRX_USDT,UNI_USDT,AAVE_USDT,OP_USDT,ARB_USDT,ENA_USDT,HYPE_USDT,PEPE_USDT,WIF_USDT,TIA_USDT,INJ_USDT,RENDER_USDT,WLD_USDT,SEI_USDT")
             put("minAiScore", 72)
             put("leverage", 5)
             put("riskUsdt", 25.0)
@@ -189,6 +189,8 @@ class SecureKeyStore(context: Context) {
             put("riskPerTradePct", 2.0)
             put("maxSafeLeverage", 20)
             put("maxMarginSharePct", 25.0)
+            // v1.7 Per-Coin Fee Detection & 30 Zero-Fee Watchlist
+            put("zeroFeeOnlyFilter", false)
         }
     }
 }

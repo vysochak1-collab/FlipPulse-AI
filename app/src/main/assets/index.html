@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>FlipPulse AI v1.6.1</title>
+<title>FlipPulse AI v1.7.0</title>
 <style>
   :root {
     --bg: #090d16;
@@ -283,7 +283,7 @@
 <div class="topbar">
   <div class="brand">
     <span id="scanDot" class="dot"></span>
-    <span id="appTitle">FlipPulse AI v1.6.1</span>
+    <span id="appTitle">FlipPulse AI v1.7.0</span>
   </div>
   <div class="badges">
     <span id="wsBadge" class="pill">WS...</span>
@@ -348,6 +348,7 @@
       <div class="card-title">
         <span>Вердикт ШІ по парі</span>
         <div style="display:flex;gap:4px;">
+          <span id="sigFee" class="pill safe">0% FEE</span>
           <span id="sigFresh" class="pill">WAIT</span>
           <span id="sigBtcCorr" class="pill">BTC: OK</span>
           <span id="sigRegime" class="pill">NEUTRAL</span>
@@ -564,8 +565,13 @@
         <div class="field"><label>Ціль R:R</label><input id="sRr" type="number" step="0.1" value="2.0" /></div>
       </div>
       <div class="field">
-        <label>Watchlist пар (через кому, формат BTC_USDT)</label>
-        <input id="sWatchlist" type="text" value="BTC_USDT,ETH_USDT,SOL_USDT,HYPE_USDT,XRP_USDT,DOGE_USDT,SUI_USDT" />
+        <label>Watchlist пар (30 монет 0-Fee, через кому, формат BTC_USDT)</label>
+        <input id="sWatchlist" type="text" value="BTC_USDT,ETH_USDT,SOL_USDT,BNB_USDT,XRP_USDT,DOGE_USDT,ADA_USDT,AVAX_USDT,SUI_USDT,LINK_USDT,DOT_USDT,LTC_USDT,BCH_USDT,NEAR_USDT,APT_USDT,TON_USDT,TRX_USDT,UNI_USDT,AAVE_USDT,OP_USDT,ARB_USDT,ENA_USDT,HYPE_USDT,PEPE_USDT,WIF_USDT,TIA_USDT,INJ_USDT,RENDER_USDT,WLD_USDT,SEI_USDT" />
+      </div>
+      <div class="check-row"><input id="sZeroFeeOnly" type="checkbox" /><label for="sZeroFeeOnly">Тільки 0-Fee монети (автоматично блокувати пари, де MEXC увімкнув комісію)</label></div>
+      <div id="zfRes" style="font-size:11px;color:var(--cyan);margin-bottom:6px;"></div>
+      <div class="btn-row" style="margin-bottom:8px;">
+        <button class="dark" onclick="autoLoad30ZeroFee()">🔄 Авто-підбір 30 монет 0-Fee з MEXC</button>
       </div>
     </div>
 
@@ -745,6 +751,9 @@ function renderState(s) {
 
     const box = document.getElementById('sigBox');
     box.className = 'sig-box ' + (sig.direction === 'LONG' ? 'long' : (sig.direction === 'SHORT' ? 'short' : ''));
+    const feeEl = document.getElementById('sigFee');
+    feeEl.textContent = sig.isZeroFee ? '0% FEE' : (sig.feeLabel || 'FEE');
+    feeEl.className = 'pill ' + (sig.isZeroFee ? 'safe' : 'warn');
     const frEl = document.getElementById('sigFresh');
     const stg = sig.signalStage || 'SCAN';
     const fr = sig.freshnessStatus || 'WAIT';
@@ -788,7 +797,7 @@ function renderState(s) {
       document.getElementById('pMargin').textContent = '$' + Number(pl.marginUsdt || 0).toFixed(2);
       document.getElementById('pNotional').textContent = '$' + Number(pl.notionalUsdt || 0).toFixed(1);
       document.getElementById('pRisk').textContent = '-$' + Number(pl.riskUsdt || 0).toFixed(2) + ' (' + Number(pl.riskPct || 0).toFixed(1) + '%)';
-      document.getElementById('pTp2').textContent = '+$' + Number(pl.profitTp2Usdt || 0).toFixed(2);
+      document.getElementById('pTp2').textContent = '+$' + Number((pl.netProfitTp2Usdt !== undefined ? pl.netProfitTp2Usdt : pl.profitTp2Usdt) || 0).toFixed(2);
       document.getElementById('pLiq').textContent = fmtPrice(pl.estLiqPrice);
       document.getElementById('pLiq').style.color = pl.liqSafe ? '#10b981' : '#ef4444';
     }
@@ -825,7 +834,7 @@ function renderState(s) {
       const dirCls = r.direction === 'LONG' ? 'long-txt' : (r.direction === 'SHORT' ? 'short-txt' : 'amber-txt');
       return '<div class="radar-item" onclick="selectPairAndGo(\'' + r.symbol + '\')" >' +
         '<div>' +
-          '<div style="font-weight:800;font-size:13px;">' + r.symbol + ' <span class="' + dirCls + '">' + r.direction + '</span></div>' +
+          '<div style="font-weight:800;font-size:13px;">' + r.symbol + ' <span class="' + dirCls + '">' + r.direction + '</span> <span class="pill ' + (r.isZeroFee ? 'safe' : 'warn') + '" style="font-size:9px;padding:1px 5px;">' + (r.isZeroFee ? '0%' : (r.feeLabel || 'FEE')) + '</span></div>' +
           '<div style="font-size:11px;color:var(--muted);">' + (r.signalStage || 'SCAN') + ' · ' + (r.freshnessStatus || 'WAIT') + ' · До рівня: ' + Number(r.distanceToSweepPct || 0).toFixed(2) + '% · Вік: ' + (r.signalAgeSec || 0) + 'с</div>' +
         '</div>' +
         '<div style="text-align:right;">' +
@@ -919,6 +928,7 @@ function renderState(s) {
     document.getElementById('sPrepAlert').checked = st.prepareAlertEnabled !== false;
     document.getElementById('sMaxDrift').value = st.maxEntryDriftPct || 0.25;
     document.getElementById('sTtl').value = st.signalTtlSec || 45;
+    document.getElementById('sZeroFeeOnly').checked = !!st.zeroFeeOnlyFilter;
   }
 
   if (document.getElementById('page-chart').classList.contains('active')) {
@@ -1107,6 +1117,16 @@ function openMexcCurrent() {
   if (!hasBridge() || !appState) return;
   window.AndroidBridge.openMexcZeroFee(appState.activeSymbol || 'BTC_USDT', (appState.settings || {}).marketType || 'FUTURES');
 }
+function autoLoad30ZeroFee() {
+  if (!hasBridge()) return;
+  document.getElementById('zfRes').textContent = 'Перевірка живих комісій на MEXC...';
+  setTimeout(() => {
+    const res = JSON.parse(window.AndroidBridge.autoLoadZeroFeeWatchlist());
+    document.getElementById('zfRes').textContent = res.msg || 'Готово';
+    settingsLoadedIntoForm = false;
+    pollState();
+  }, 50);
+}
 function applyQuickDeposit() {
   const dep = parseFloat(document.getElementById('qDepo').value) || 500;
   const rPct = parseFloat(document.getElementById('qRiskPct').value) || 2.0;
@@ -1160,7 +1180,8 @@ function saveAllSettings() {
     pcBridgeEnabled: document.getElementById('sPcBridge').checked,
     prepareAlertEnabled: document.getElementById('sPrepAlert').checked,
     maxEntryDriftPct: parseFloat(document.getElementById('sMaxDrift').value) || 0.25,
-    signalTtlSec: parseInt(document.getElementById('sTtl').value, 10) || 45
+    signalTtlSec: parseInt(document.getElementById('sTtl').value, 10) || 45,
+    zeroFeeOnlyFilter: document.getElementById('sZeroFeeOnly').checked
   });
   window.AndroidBridge.saveSettings(JSON.stringify(st));
   alert('Налаштування збережено!');
@@ -1262,7 +1283,8 @@ function checkUpdate() {
     pcBridgeEnabled: document.getElementById('sPcBridge').checked,
     prepareAlertEnabled: document.getElementById('sPrepAlert').checked,
     maxEntryDriftPct: parseFloat(document.getElementById('sMaxDrift').value) || 0.25,
-    signalTtlSec: parseInt(document.getElementById('sTtl').value, 10) || 45
+    signalTtlSec: parseInt(document.getElementById('sTtl').value, 10) || 45,
+    zeroFeeOnlyFilter: document.getElementById('sZeroFeeOnly').checked
   });
   document.getElementById('otaStatusText').textContent = 'Перевірка GitHub Releases...';
   setTimeout(() => {
@@ -1280,7 +1302,8 @@ function installUpdate(force) {
     pcBridgeEnabled: document.getElementById('sPcBridge').checked,
     prepareAlertEnabled: document.getElementById('sPrepAlert').checked,
     maxEntryDriftPct: parseFloat(document.getElementById('sMaxDrift').value) || 0.25,
-    signalTtlSec: parseInt(document.getElementById('sTtl').value, 10) || 45
+    signalTtlSec: parseInt(document.getElementById('sTtl').value, 10) || 45,
+    zeroFeeOnlyFilter: document.getElementById('sZeroFeeOnly').checked
   });
   window.AndroidBridge.downloadAndInstallUpdate(!!force);
   pollState();

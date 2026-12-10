@@ -54,6 +54,11 @@ data class PositionPlan(
     val stopDistPct: Double = 0.0,
     val profitTp1Usdt: Double = 0.0,
     val profitTp2Usdt: Double = 0.0,
+    val makerFeePct: Double = 0.0,
+    val takerFeePct: Double = 0.0,
+    val isZeroFee: Boolean = true,
+    val estFeeCostUsdt: Double = 0.0,
+    val netProfitTp2Usdt: Double = 0.0,
     val estLiqPrice: Double = 0.0,
     val liqSafe: Boolean = true
 ) {
@@ -70,6 +75,11 @@ data class PositionPlan(
         put("stopDistPct", safe(stopDistPct))
         put("profitTp1Usdt", safe(profitTp1Usdt))
         put("profitTp2Usdt", safe(profitTp2Usdt))
+        put("makerFeePct", safe(makerFeePct))
+        put("takerFeePct", safe(takerFeePct))
+        put("isZeroFee", isZeroFee)
+        put("estFeeCostUsdt", safe(estFeeCostUsdt))
+        put("netProfitTp2Usdt", safe(netProfitTp2Usdt))
         put("estLiqPrice", safe(estLiqPrice))
         put("liqSafe", liqSafe)
     }
@@ -111,6 +121,10 @@ data class FlipSignal(
     val reasons: List<String>,
     val features: DoubleArray,
     val chartMarkers: List<ChartMarker>,
+    val makerFeePct: Double = 0.0,
+    val takerFeePct: Double = 0.0,
+    val isZeroFee: Boolean = true,
+    val feeLabel: String = "0% FEE",
     val positionPlan: PositionPlan = PositionPlan(),
     val timestampMs: Long
 ) {
@@ -160,6 +174,10 @@ data class FlipSignal(
             })
         }
         put("chartMarkers", mArr)
+        put("makerFeePct", safe(makerFeePct))
+        put("takerFeePct", safe(takerFeePct))
+        put("isZeroFee", isZeroFee)
+        put("feeLabel", feeLabel)
         put("positionPlan", positionPlan.toJson())
         put("timestampMs", timestampMs)
     }
@@ -325,25 +343,37 @@ class FlipAiEngine(private val store: SecureKeyStore) {
         tp2: Double,
         isLong: Boolean,
         maxUserLeverage: Int = 20,
-        maxMarginSharePct: Double = 25.0
+        maxMarginSharePct: Double = 25.0,
+        makerFeePct: Double = 0.0,
+        takerFeePct: Double = 0.0
     ): PositionPlan {
         val deposit = depositUsdt.coerceAtLeast(10.0)
         val rPct = riskPerTradePct.coerceIn(0.25, 10.0)
         val maxLevCap = maxUserLeverage.coerceIn(1, 50)
         val marginCapPct = maxMarginSharePct.coerceIn(5.0, 80.0)
+        val mFee = makerFeePct.coerceIn(0.0, 0.5)
+        val tFee = takerFeePct.coerceIn(0.0, 0.5)
+        val isZero = mFee <= 0.0001 && tFee <= 0.0001
 
         if (!entryPrice.isFinite() || entryPrice <= 0.0 || !stopLoss.isFinite() || stopLoss <= 0.0) {
-            return PositionPlan(depositUsdt = deposit, riskPct = rPct, safeMaxLeverage = maxLevCap)
+            return PositionPlan(
+                depositUsdt = deposit,
+                riskPct = rPct,
+                safeMaxLeverage = maxLevCap,
+                makerFeePct = mFee,
+                takerFeePct = tFee,
+                isZeroFee = isZero
+            )
         }
 
         val rawStopPct = (abs(entryPrice - stopLoss) / entryPrice) * 100.0
         val stopDistPct = if (rawStopPct < 0.05) 0.25 else rawStopPct
-        val effectiveStopPct = stopDistPct + 0.04 // 0.04% stop slippage safety buffer
+        val roundTripSlFeePct = mFee + tFee
+        val effectiveStopPct = stopDistPct + 0.04 + roundTripSlFeePct
 
         val targetRiskUsdt = deposit * (rPct / 100.0)
         val idealNotional = targetRiskUsdt / (effectiveStopPct / 100.0)
 
-        // Anti-liquidation safety: keep isolated liq distance >= 2.2x stopDist + 0.6%
         val liqSafeLev = floor(100.0 / (stopDistPct * 2.2 + 0.6)).toInt()
         val safeMaxLev = min(maxLevCap, liqSafeLev).coerceAtLeast(1)
 
@@ -363,6 +393,8 @@ class FlipAiEngine(private val store: SecureKeyStore) {
         val tp2MovePct = (abs(tp2 - entryPrice) / entryPrice) * 100.0
         val profitTp1 = finalNotional * (tp1MovePct / 100.0)
         val profitTp2 = finalNotional * (tp2MovePct / 100.0)
+        val estFeeUsd = finalNotional * ((mFee + tFee) / 100.0)
+        val netTp2 = (profitTp2 - finalNotional * ((mFee + mFee) / 100.0)).coerceAtLeast(0.0)
 
         val liqDistFrac = ((1.0 / recLev) - 0.005).coerceAtLeast(0.01)
         val estLiq = if (isLong) entryPrice * (1.0 - liqDistFrac) else entryPrice * (1.0 + liqDistFrac)
@@ -380,6 +412,11 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             stopDistPct = stopDistPct,
             profitTp1Usdt = profitTp1,
             profitTp2Usdt = profitTp2,
+            makerFeePct = mFee,
+            takerFeePct = tFee,
+            isZeroFee = isZero,
+            estFeeCostUsdt = estFeeUsd,
+            netProfitTp2Usdt = netTp2,
             estLiqPrice = estLiq,
             liqSafe = liqSafe
         )
@@ -397,7 +434,8 @@ class FlipAiEngine(private val store: SecureKeyStore) {
         depositUsdt: Double = 500.0,
         riskPerTradePct: Double = 2.0,
         maxSafeLeverage: Int = 20,
-        maxMarginSharePct: Double = 25.0
+        maxMarginSharePct: Double = 25.0,
+        zeroFeeOnlyFilter: Boolean = false
     ): FlipSignal {
         val candles = snapshot.candles
         val n = candles.size
@@ -745,8 +783,24 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             else -> "OK"
         }
 
+        // Per-coin live MEXC fee check: blocks paid coins if zeroFeeOnlyFilter is ON, or if fee eats > 20% of TP2!
+        val rtFeePct = snapshot.makerFeePct + snapshot.takerFeePct
+        val estSlDistPreview = (atrBase * 0.95).coerceIn(snapshot.lastPrice * 0.0022, snapshot.lastPrice * 0.025)
+        val estMovePreviewPct = (estSlDistPreview * rrTarget / snapshot.lastPrice.coerceAtLeast(1e-8)) * 100.0
+        val feeBlock = (zeroFeeOnlyFilter && !snapshot.isZeroFee) ||
+            (rtFeePct > 0.0001 && estMovePreviewPct < rtFeePct * 5.0)
+        val feeLabel = if (snapshot.isZeroFee) {
+            "0% FEE"
+        } else {
+            "FEE ${fmt(snapshot.makerFeePct, 2)}/${fmt(snapshot.takerFeePct, 2)}%"
+        }
+
         val trendRun = (kaufmanEr > 0.62) || (kaufmanEr > 0.52 && oiDeltaPct > 0.06)
         val regime = when {
+            feeBlock -> {
+                logit -= 2.20
+                "FEE_BLOCK"
+            }
             helicopterBlock -> {
                 logit -= 2.20
                 "HELICOPTER_BLOCK"
@@ -782,7 +836,7 @@ class FlipAiEngine(private val store: SecureKeyStore) {
 
         val isHardBlocked = regime in setOf(
             "TREND_BLOCK", "BTC_CORR_BLOCK", "HELICOPTER_BLOCK",
-            "BLEED_BLOCK", "SPOOF_OI_BLOCK", "WEAK_RECLAIM"
+            "BLEED_BLOCK", "SPOOF_OI_BLOCK", "WEAK_RECLAIM", "FEE_BLOCK"
         )
         // GUARD 5: Adaptive Losing-Streak Throttle (+4% bar after 3 consecutive stop-outs)
         val effectiveMinScore = (minAiScore + if (lossStreak >= 3) 4 else 0).coerceAtMost(84)
@@ -829,6 +883,7 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             !btcBlocked &&
             !helicopterBlock &&
             !prepareBlockedByBleed &&
+            !feeBlock &&
             kaufmanEr <= 0.60
 
         val signalStage = when {
@@ -868,6 +923,7 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             "BLEED_BLOCK" -> reasons.add("Анти-Злив: EMA20/34 проти фліпу без капітуляції OI")
             "SPOOF_OI_BLOCK" -> reasons.add("Анти-Спуфінг: OI росте в бік пробою, ігноруємо стінку стакану")
             "WEAK_RECLAIM" -> reasons.add("Слабке повернення: свічка закрилась біля екстремуму (ризик 2-го заколу)")
+            "FEE_BLOCK" -> reasons.add("Фільтр комісії: пара має комісію $feeLabel (ціль замала або увімкнено «Тільки 0-Fee»)")
             "TREND_BLOCK" -> reasons.add("Блок ШІ: імпульсний тренд (ER=${fmt(kaufmanEr, 2)})")
         }
         if (lossStreak >= 3) reasons.add("Захист серії збитків: поріг ШІ підвищено до $effectiveMinScore%")
@@ -909,7 +965,9 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             tp2 = tp2,
             isLong = refSideLong,
             maxUserLeverage = maxSafeLeverage,
-            maxMarginSharePct = maxMarginSharePct
+            maxMarginSharePct = maxMarginSharePct,
+            makerFeePct = snapshot.makerFeePct,
+            takerFeePct = snapshot.takerFeePct
         )
 
         return FlipSignal(
@@ -948,6 +1006,10 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             reasons = reasons,
             features = features,
             chartMarkers = markers,
+            makerFeePct = snapshot.makerFeePct,
+            takerFeePct = snapshot.takerFeePct,
+            isZeroFee = snapshot.isZeroFee,
+            feeLabel = feeLabel,
             positionPlan = posPlan,
             timestampMs = snapshot.fetchedAtMs
         )

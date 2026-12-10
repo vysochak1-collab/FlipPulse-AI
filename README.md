@@ -1,12 +1,19 @@
-# FlipPulse AI v1.6 — Перевірений на реальних API та угодах MEXC (Android OTA + PC Autofill)
+# FlipPulse AI v1.7.0 — 30 монет 0-Fee MEXC + Живий контроль комісій + Android OTA + PC Autofill
 
-Проєкт налаштовано під профіль GitHub **`https://github.com/vysochak1-collab`** (`app/flippulse-ota.jks` для оновлень прямо на телефоні).
+Проєкт налаштовано під профіль GitHub **`https://github.com/vysochak1-collab`** (`app/flippulse-ota.jks` для OTA-оновлень прямо на телефоні).
 
-## Що виправлено після прогону на реальних схемах MEXC та реальних угодах (v1.6)
+## Що нового у v1.7.0
 
-1. **WebSocket `sub.ticker` + `"gzip": false` (`MexcWsStream.kt`):** загальний канал `push.tickers` на MEXC не містить `holdVol` (OI), `fundingRate` та `amount24`. У v1.6 додано посимвольну підписку `sub.ticker` (з реальним OI і фандингом), декодер бінарних GZIP-фреймів та захист від занулення OI у `MexcApiClient.kt`.
-2. **Актуальний ендпоінт виставлення ордера (`MexcApiClient.kt`):** оновлено з застарілого `/api/v1/private/order/submit` на актуальний офіційний **`POST /api/v1/private/order/create`**.
-3. **Усунено Race Condition подвійного закриття позиції (`FlipMonitorService.kt`):** додано атомарне блокування `positionLock` — WebSocket і REST-цикл більше не можуть двічі закрити ту саму угоду й подвоїти PnL або навчання ШІ.
-4. **Точний перерахунок `contractSize` у `deals` і стакані + прапор ліквідацій `O=2` (`MexcApiClient.kt`, `FlipAiEngine.kt`):** обсяги угод і стінок тепер множаться на реальний `contractSize`, а прапор закриття позицій `O=2` дає ранній сигнал виснаження ще в перші 3 хвилини після запуску.
-5. **Захист кешу специфікації контракту (`MexcApiClient.kt`):** при збої мережі fallback-значення більше не кешуються — ордер по DOGE/XRP/SOL ніколи не округлиться за тіком BTC.
-6. **Реалістичне виконання Maker-ліміток у `PAPER_AUTO` + чисте перемикання ТФ (`FlipMonitorService.kt`):** лімітка чекає реального дотику ціни і скасовується, якщо ціна втекла > `0.35%` без заповнення.
+1. **30 ліквідних монет 0-Fee за замовчуванням** у Watchlist:
+   `BTC_USDT,ETH_USDT,SOL_USDT,BNB_USDT,XRP_USDT,DOGE_USDT,ADA_USDT,AVAX_USDT,SUI_USDT,LINK_USDT,DOT_USDT,LTC_USDT,BCH_USDT,NEAR_USDT,APT_USDT,TON_USDT,TRX_USDT,UNI_USDT,AAVE_USDT,OP_USDT,ARB_USDT,ENA_USDT,HYPE_USDT,PEPE_USDT,WIF_USDT,TIA_USDT,INJ_USDT,RENDER_USDT,WLD_USDT,SEI_USDT`
+2. **Живе визначення комісії MEXC для кожної монети (`MexcApiClient.kt`):**
+   - За **1 груповий запит** `GET /api/v1/contract/detail` додаток завантажує реальні `makerFeeRate` та `takerFeeRate` для всіх ф'ючерсів MEXC (оновлюється кожні 30 хв).
+   - На картках графіка, радара, ПК-монітора й Telegram відображається статус **`0% FEE`** або **`FEE X%/Y%`**.
+   - У налаштуваннях додано перемикач **«Тільки 0-Fee монети»** і кнопку **«🔄 Авто-підбір 30 монет 0-Fee з MEXC»**.
+3. **Комісійно-точний калькулятор і `FEE_BLOCK` (`FlipAiEngine.kt`):**
+   - Якщо на монеті є комісія, вона автоматично враховується в ризику стоп-лосса (`effectiveStopPct`) та показується **Чистий TP2 після комісій**.
+   - Якщо комісія з'їдає `> 20%` від цілі `TP2`, сигнал автоматично блокується статусом **`FEE_BLOCK`**.
+4. **Оптимізація під 30 монет без перевищення лімітів Anti-Ban:**
+   - Плавна посимвольна підписка WebSocket `sub.ticker` (інтервал `110мс`, усі 30 монет у реальному часі).
+   - Пріоритетний стартовий прогрів усіх 30 пулів ліквідності (~60 с), кеш спот-обсягів `90 с`, навантаження REST `< 15 req / 10s` (менше 5% від ліміту MEXC).
+5. **У комплекті:** оновлене розширення **`MEXC-PC-Autofill-Extension`** (v1.7.1, прямий зв'язок із телефоном + фікс мовних редіректів MEXC).

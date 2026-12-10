@@ -181,6 +181,13 @@ class FlipMonitorService : Service() {
     private fun startScanLoop() {
         scanJob?.cancel()
         scanJob = scope.launch {
+            // 1 single REST call loads contractSize, tick sizes, and LIVE Maker/Taker fees for all MEXC USDT pairs!
+            try {
+                currentBotStage = "Завантаження тарифів та контрактів MEXC (1 запит)..."
+                val loaded = api.prefetchAllContractSpecs()
+                if (loaded > 0) addLog("SYSTEM", "Завантажено $loaded контрактів MEXC з живими комісіями")
+            } catch (_: Exception) {
+            }
             var idx = 0
             while (isActive) {
                 if (!isScanning) {
@@ -202,18 +209,26 @@ class FlipMonitorService : Service() {
                     .filter { it.isNotEmpty() }
                     .ifEmpty { listOf("BTC_USDT") }
 
+                // Refresh bulk MEXC fee catalog every ~30 min automatically
+                if (idx > 0 && idx % 600 == 0) {
+                    try { api.prefetchAllContractSpecs() } catch (_: Exception) {}
+                }
+
                 val prioritySym = priorityQueue.poll()
                 val btcStale = btcCorrOn && (System.currentTimeMillis() - btcContext.updatedAtMs > 45_000L)
+                // During startup warmup, prioritize uninitialized watchlist coins so all 30 liquidity pools warm up in ~60s!
+                val uninitializedSym = watchlist.firstOrNull { !snapshots.containsKey(it) }
 
                 val sym = when {
-                    prioritySym != null -> prioritySym
                     forceActiveRefresh -> {
                         forceActiveRefresh = false
                         activeSym
                     }
+                    prioritySym != null -> prioritySym
                     btcStale && activeSym != "BTC_USDT" -> "BTC_USDT"
-                    idx % 2 == 0 -> activeSym
-                    else -> watchlist[(idx / 2) % watchlist.size]
+                    uninitializedSym != null && idx % 4 != 0 -> uninitializedSym
+                    idx % 3 == 0 -> activeSym
+                    else -> watchlist[idx % watchlist.size]
                 }
                 idx++
 
@@ -243,7 +258,8 @@ class FlipMonitorService : Service() {
                             depositUsdt = settings.optDouble("accountBalanceUsdt", 500.0),
                             riskPerTradePct = settings.optDouble("riskPerTradePct", 2.0),
                             maxSafeLeverage = settings.optInt("maxSafeLeverage", 20),
-                            maxMarginSharePct = settings.optDouble("maxMarginSharePct", 25.0)
+                            maxMarginSharePct = settings.optDouble("maxMarginSharePct", 25.0),
+                            zeroFeeOnlyFilter = settings.optBoolean("zeroFeeOnlyFilter", false)
                         )
                         signals[sym] = sig
 
@@ -629,7 +645,7 @@ class FlipMonitorService : Service() {
             val lp = wsStream.liveTicks[sig.symbol]?.lastPrice ?: sig.livePrice
             val refreshed = ai.refreshSignalWithLiveTick(sig, lp, nowMs, maxDrift, maxChase, ttlSec)
             val isL = if (refreshed.direction != "NEUTRAL") refreshed.direction == "LONG" else refreshed.prepareSide == "LONG"
-            val freshPlan = ai.computePositionPlan(depUsdt, riskPct, refreshed.entryPrice, refreshed.stopLoss, refreshed.takeProfit1, refreshed.takeProfit2, isL, maxSafeLev, maxMarginPct)
+            val freshPlan = ai.computePositionPlan(depUsdt, riskPct, refreshed.entryPrice, refreshed.stopLoss, refreshed.takeProfit1, refreshed.takeProfit2, isL, maxSafeLev, maxMarginPct, refreshed.makerFeePct, refreshed.takerFeePct)
             refreshed.copy(positionPlan = freshPlan)
         }.sortedWith(
             compareByDescending<FlipSignal> { if (it.freshnessStatus == "FRESH") 4 else (stageRank[it.signalStage] ?: 0) }
@@ -654,7 +670,7 @@ class FlipMonitorService : Service() {
         val freshActiveSig = activeSig?.let {
             val r = ai.refreshSignalWithLiveTick(it, activeLivePrice, nowMs, maxDrift, maxChase, ttlSec)
             val isL = if (r.direction != "NEUTRAL") r.direction == "LONG" else r.prepareSide == "LONG"
-            val fp = ai.computePositionPlan(depUsdt, riskPct, r.entryPrice, r.stopLoss, r.takeProfit1, r.takeProfit2, isL, maxSafeLev, maxMarginPct)
+            val fp = ai.computePositionPlan(depUsdt, riskPct, r.entryPrice, r.stopLoss, r.takeProfit1, r.takeProfit2, isL, maxSafeLev, maxMarginPct, r.makerFeePct, r.takerFeePct)
             r.copy(positionPlan = fp)
         }
 
@@ -692,6 +708,8 @@ class FlipMonitorService : Service() {
                     put("fetchedAtMs", activeSnap.fetchedAtMs)
                 })
             }
+            put("zeroFeeCount", sortedRadar.count { it.isZeroFee })
+            put("paidFeeCount", sortedRadar.count { !it.isZeroFee })
             put("radar", radarArr)
             put("logs", logsArr)
             put("activePositions", posArr)
@@ -821,6 +839,17 @@ class FlipMonitorService : Service() {
         val ok = ai.importMemoryJson(raw)
         if (ok) addLog("SYSTEM", "Пам'ять ШІ успішно імпортовано")
         return ok
+    }
+
+    fun autoLoadZeroFeeWatchlist(): Pair<Boolean, String> {
+        val (syms, msg) = api.discoverZeroFeeSymbols(30)
+        if (syms.isEmpty()) return false to msg
+        val st = store.loadSettings()
+        st.put("watchlist", syms.joinToString(","))
+        store.saveSettings(st)
+        syncWsWatchlist(st)
+        addLog("SYSTEM", msg)
+        return true to msg
     }
 
     fun toggleScanning(): Boolean {

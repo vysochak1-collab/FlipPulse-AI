@@ -149,12 +149,13 @@ class TelegramNotifier {
         val text = buildString {
             append("$dirIcon · <b>${esc(sig.symbol)}</b> (${esc(sig.timeframe)})\n")
             append("⚡ Статус: <b>АКТУАЛЬНО</b> (дрейф ${fmt(sig.entryDriftPct, 2)}% · вік ${sig.signalAgeSec}с)\n")
-            append("🤖 ШІ: <b>${sig.aiScore}% (${esc(sig.grade)})</b> · BTC: <code>${esc(sig.btcCorrStatus)}</code>\n\n")
+            val feeTag = if (sig.isZeroFee) "🟢 0% FEE" else "⚠️ ${esc(sig.feeLabel)}"
+            append("🤖 ШІ: <b>${sig.aiScore}% (${esc(sig.grade)})</b> · BTC: <code>${esc(sig.btcCorrStatus)}</code> · $feeTag\n\n")
             append("💼 <b>Розрахунок від депозиту \$${fmt(p.depositUsdt, 0)}:</b>\n")
             append("• Плече: <b>${p.recommendedLeverage}x Isolated</b> (макс. безпечне ${p.safeMaxLeverage}x)\n")
             append("• Маржа (свої): <b>\$${fmt(p.marginUsdt, 2)}</b> | Обсяг: <b>\$${fmt(p.notionalUsdt, 2)}</b>\n")
             append("• Кількість: <code>${fmt(p.qtyCoins, 5)}</code> | Ліквідація: <code>${fmtPrice(p.estLiqPrice)}</code>\n")
-            append("• Ризик SL: <b>-\$${fmt(p.riskUsdt, 2)} (-${fmt(p.riskPct, 2)}%)</b> | Профіт TP2: <b>+\$${fmt(p.profitTp2Usdt, 2)}</b>\n\n")
+            append("• Ризик SL: <b>-\$${fmt(p.riskUsdt, 2)} (-${fmt(p.riskPct, 2)}%)</b> | Чистий TP2: <b>+\$${fmt(p.netProfitTp2Usdt, 2)}</b>\n\n")
             append("🎯 Вхід (Maker): <code>${fmtPrice(sig.entryPrice)}</code>\n")
             append("🛑 Стоп (SL): <code>${fmtPrice(sig.stopLoss)}</code> (-${fmt(p.stopDistPct, 2)}%)\n")
             append("✅ TP1 (BE): <code>${fmtPrice(sig.takeProfit1)}</code>\n")
