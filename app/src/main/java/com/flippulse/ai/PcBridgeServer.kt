@@ -1,22 +1,28 @@
 package com.flippulse.ai
 
 import android.content.Context
+import android.net.Uri
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class PcBridgeServer(
     private val context: Context,
     private val port: Int = 8787,
     private val stateProvider: () -> String,
+    private val actionHandler: (String, String) -> Pair<Boolean, String>,
     private val onLog: (String) -> Unit
 ) {
-    private val executor = Executors.newCachedThreadPool()
+    private var acceptExecutor: ExecutorService? = null
+    private var workerExecutor: ExecutorService? = null
     private var serverSocket: ServerSocket? = null
 
     @Volatile
@@ -24,21 +30,30 @@ class PcBridgeServer(
 
     fun getUrl(): String = "http://${getLocalIpAddress()}:$port"
 
+    @Synchronized
     fun start() {
         if (isRunning) return
         isRunning = true
-        executor.execute {
+        val acc = Executors.newSingleThreadExecutor()
+        val wrk = Executors.newFixedThreadPool(8)
+        acceptExecutor = acc
+        workerExecutor = wrk
+
+        acc.execute {
             try {
-                val ss = ServerSocket(port)
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(port))
+                }
                 serverSocket = ss
                 onLog("PC Bridge активний: ${getUrl()}")
                 while (isRunning && !ss.isClosed) {
-                    val client = try {
-                        ss.accept()
+                    val client = try { ss.accept() } catch (_: Exception) { break }
+                    try {
+                        wrk.execute { handleClient(client) }
                     } catch (_: Exception) {
-                        break
+                        try { client.close() } catch (_: Exception) {}
                     }
-                    executor.execute { handleClient(client) }
                 }
             } catch (e: Exception) {
                 isRunning = false
@@ -47,13 +62,15 @@ class PcBridgeServer(
         }
     }
 
+    @Synchronized
     fun stop() {
         isRunning = false
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
+        try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        try { acceptExecutor?.shutdownNow() } catch (_: Exception) {}
+        try { workerExecutor?.shutdownNow() } catch (_: Exception) {}
+        acceptExecutor = null
+        workerExecutor = null
     }
 
     private fun handleClient(socket: Socket) {
@@ -69,22 +86,29 @@ class PcBridgeServer(
             val path = requestLine.split(" ").getOrNull(1) ?: "/"
             val out = socket.getOutputStream()
 
-            if (path.startsWith("/api/state")) {
-                val jsonBytes = stateProvider().toByteArray(Charsets.UTF_8)
-                writeHttp(out, "200 OK", "application/json; charset=utf-8", jsonBytes)
-            } else if (path == "/api/ping") {
-                val okBytes = """{"ok":true,"app":"FlipPulseAI","version":"${BuildConfig.VERSION_NAME}"}""".toByteArray(Charsets.UTF_8)
-                writeHttp(out, "200 OK", "application/json; charset=utf-8", okBytes)
-            } else {
-                val htmlBytes = loadPcDeskAsset()
-                writeHttp(out, "200 OK", "text/html; charset=utf-8", htmlBytes)
+            when {
+                path.startsWith("/api/state") -> {
+                    writeHttp(out, "200 OK", "application/json; charset=utf-8", stateProvider().toByteArray(Charsets.UTF_8))
+                }
+                path.startsWith("/api/action") -> {
+                    val uri = Uri.parse("http://localhost$path")
+                    val act = uri.getQueryParameter("type") ?: ""
+                    val sym = uri.getQueryParameter("symbol") ?: ""
+                    val (ok, msg) = actionHandler(act, sym)
+                    val resBytes = JSONObject().apply { put("ok", ok); put("msg", msg) }.toString().toByteArray(Charsets.UTF_8)
+                    writeHttp(out, "200 OK", "application/json; charset=utf-8", resBytes)
+                }
+                path == "/api/ping" -> {
+                    val okBytes = """{"ok":true,"app":"FlipPulseAI","version":"${BuildConfig.VERSION_NAME}"}""".toByteArray(Charsets.UTF_8)
+                    writeHttp(out, "200 OK", "application/json; charset=utf-8", okBytes)
+                }
+                else -> {
+                    writeHttp(out, "200 OK", "text/html; charset=utf-8", loadPcDeskAsset())
+                }
             }
         } catch (_: Exception) {
         } finally {
-            try {
-                socket.close()
-            } catch (_: Exception) {
-            }
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
@@ -92,7 +116,7 @@ class PcBridgeServer(
         return try {
             context.assets.open("pc_desk.html").use { it.readBytes() }
         } catch (_: Exception) {
-            "<html><body style='background:#090d16;color:#fff;font-family:sans-serif'><h2>FlipPulse PC Bridge</h2><p>API: /api/state</p></body></html>".toByteArray(Charsets.UTF_8)
+            "<html><body style='background:#090d16;color:#fff;font-family:sans-serif'><h2>FlipPulse PC Bridge</h2></body></html>".toByteArray(Charsets.UTF_8)
         }
     }
 
@@ -122,9 +146,7 @@ class PcBridgeServer(
                         val addr = addrs.nextElement()
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
                             val ip = addr.hostAddress ?: continue
-                            if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
-                                return ip
-                            }
+                            if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) return ip
                         }
                     }
                 }

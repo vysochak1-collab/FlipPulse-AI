@@ -11,8 +11,8 @@ android {
         applicationId = "com.flippulse.ai"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.8.1"
+        versionCode = 23
+        versionName = "2.1.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"vysochak1-collab\"")
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"FlipPulse-AI\"")

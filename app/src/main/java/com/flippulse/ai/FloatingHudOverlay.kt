@@ -246,6 +246,18 @@ class FloatingHudOverlay(private val context: Context) {
     private fun bindSignal(sig: FlipSignal) {
         val p = sig.positionPlan
         val symShort = sig.symbol.replace("_USDT", "")
+        if (sig.isDeadCoin) {
+            rootView?.background = roundedBg("#EE0B1120", "#64748B", 12)
+            titleView?.text = "💀 $symShort · МЕРТВА МОНЕТА"
+            curEntry = ""; curUsdt = ""; curMargin = ""; curSl = ""; curTp = ""
+            chipEntry?.text = "ATR: малий"
+            chipUsdt?.text = "USDT: --"
+            chipMargin?.text = "Маржа: --"
+            chipSl?.text = "SL: --"
+            chipTp?.text = "TP: --"
+            statusView?.text = "⛔ Монета не рухається — не заходь у ринок!"
+            return
+        }
         val actionable = (sig.signalStage == "ENTER" || sig.signalStage == "PREPARE") && sig.entryPrice > 0.0
         if (!actionable) {
             rootView?.background = roundedBg("#EE0B1120", "#475569", 12)

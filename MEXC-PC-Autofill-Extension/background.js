@@ -1,5 +1,13 @@
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.type !== "FP_FETCH_BRIDGE") return false;
+  if (!msg) return false;
+  if (msg.type === "FP_SEND_ACTION") {
+    const baseUrl = String(msg.url || "").trim().replace(/\/$/, "");
+    fetch(baseUrl + "/api/action?type=" + encodeURIComponent(msg.action) + "&symbol=" + encodeURIComponent(msg.symbol), { cache: "no-store" })
+      .then(async (r) => sendResponse(await r.json()))
+      .catch((e) => sendResponse({ ok: false, msg: String(e) }));
+    return true;
+  }
+  if (msg.type !== "FP_FETCH_BRIDGE") return false;
   const baseUrl = String(msg.url || "").trim().replace(/\/$/, "");
   if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
     sendResponse({ ok: false, error: "Введи адресу виду http://192.168.x.x:8787" });

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>FlipPulse AI v1.7.0 — PC FlipDesk (Калькулятор Депозиту + Автозаповнення MEXC 0%)</title>
+<title>FlipPulse AI v2.1.0 — PC FlipDesk (Калькулятор Депозиту + Автозаповнення MEXC 0%)</title>
 <style>
   :root {
     --bg: #090d16; --card: #111827; --card2: #172033; --border: #1f2b42;
@@ -68,7 +68,7 @@
 <body>
 <div class="top">
   <div>
-    <h2 style="margin:0;">⚡ FlipPulse AI v1.7.0 — PC FlipDesk</h2>
+    <h2 style="margin:0;">⚡ FlipPulse AI v2.1.0 — PC FlipDesk</h2>
     <div id="statusLine" style="color:var(--muted);font-size:12px;margin-top:3px;">Підключення до телефону...</div>
   </div>
   <div class="controls">
@@ -247,7 +247,7 @@ function testAlert() {
 }
 
 function renderRadar(s) {
-  const radar = s.radar || [];
+  const radar = (s.radar || []).filter(r => !r.isDeadCoin);
   const now = Date.now();
   window._cardPlans = {};
   document.getElementById('grid').innerHTML = radar.map(x => {
@@ -299,11 +299,17 @@ function renderRadar(s) {
         '<button class="copy" onclick="copyVal(\'' + plan.notionalUsdt.toFixed(1) + '\', this)" >USDT</button>' +
         '<button class="copy" onclick="copyVal(\'' + fmt(x.stopLoss) + '\', this)" >SL</button>' +
         '<button class="copy" onclick="copyVal(\'' + fmt(x.takeProfit2) + '\', this)" >TP</button>' +
+        '<button class="copy" onclick="sendPcAction(\'TAKE_REAL\', \'' + x.symbol + '\')">✅ Взяв</button>' +
+        '<button class="copy" onclick="sendPcAction(\'WATCH_LIMIT\', \'' + x.symbol + '\')">⏳ Очікую</button>' +
       '</div>' +
     '</div>';
   }).join('');
 }
 
+async function sendPcAction(type, sym) {
+  const base = isServedByPhone ? '' : urlInput.value.trim().replace(/\/$/, '');
+  try { const r = await fetch(base + '/api/action?type=' + type + '&symbol=' + sym); const j = await r.json(); alert(j.msg || 'OK'); poll(); } catch(e) { alert('Немає звʼязку з телефоном'); }
+}
 function triggerCardOpen(sym) {
   const item = window._cardPlans && window._cardPlans[sym];
   if (!item) return;
@@ -317,9 +323,18 @@ async function poll() {
     const s = await resp.json();
     lastState = s;
     const btc = s.btcContext || {};
+    const ai = s.aiMemory || {};
+    const rs = s.realStats || {};
+    const qCnt = Number(ai.activeQuarantinedCount || 0);
+    const defTag = ai.defensiveActive ? ' · 🛡0.5x' : '';
+    const qTag = qCnt > 0 ? (' · Карантин:' + qCnt) : '';
     document.getElementById('statusLine').textContent =
-      'Зʼєднано (v' + (s.appVersion || '1.5') + ') · WS: ' + (s.wsConnected ? 'LIVE' : 'REST') +
-      ' · BTC: ' + (btc.bias || 'NEUTRAL') + ' (' + Number(btc.movePct5Bars || 0).toFixed(2) + '%) · ' + (s.botStage || '');
+      'Зʼєднано (v' + (s.appVersion || '2.1.0') + ') · WS: ' + (s.wsConnected ? 'LIVE' : 'REST') +
+      ' · BTC: ' + (btc.bias || 'NEUTRAL') + ' (' + Number(btc.movePct5Bars || 0).toFixed(2) + '%)' +
+      ' · 24г: ' + (Number(rs.pnl1dUsd || 0) >= 0 ? '+$' : '-$') + Math.abs(Number(rs.pnl1dUsd || 0)).toFixed(2) +
+      ' · 7д: ' + (Number(rs.pnl7dUsd || 0) >= 0 ? '+$' : '-$') + Math.abs(Number(rs.pnl7dUsd || 0)).toFixed(2) +
+      ' · 30д: ' + (Number(rs.pnl30dUsd || 0) >= 0 ? '+$' : '-$') + Math.abs(Number(rs.pnl30dUsd || 0)).toFixed(2) +
+      defTag + qTag + ' · ' + (s.botStage || '');
     renderRadar(s);
   } catch (e) {
     document.getElementById('statusLine').textContent = 'Немає звʼязку з ' + (base || location.origin) + ' — перевір Wi-Fi або використовуй кнопки Telegram.';
@@ -327,7 +342,8 @@ async function poll() {
 }
 
 saveCalcPrefs();
-setInterval(poll, 1000);
+setInterval(() => { if (!document.hidden) poll(); }, 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 poll();
 </script>
 </body>

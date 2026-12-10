@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
 import kotlin.math.roundToLong
 
 data class Candle(
@@ -33,13 +34,20 @@ data class ContractSpec(
     val priceScale: Int,
     val minVol: Int,
     val maxVol: Int,
-    val makerFeeRate: Double = 0.0, // e.g., 0.0 for 0% Maker, 0.0001 for 0.01%
-    val takerFeeRate: Double = 0.0  // e.g., 0.0 for 0% Taker, 0.0002 for 0.02%
+    val makerFeeRate: Double = 0.0,
+    val takerFeeRate: Double = 0.0
 ) {
     val makerFeePct: Double get() = makerFeeRate * 100.0
     val takerFeePct: Double get() = takerFeeRate * 100.0
     val isZeroFee: Boolean get() = makerFeeRate <= 0.000001 && takerFeeRate <= 0.000001
 }
+
+data class HtfContext(
+    val bias: String = "NEUTRAL", // STRONG_UP | UP | NEUTRAL | DOWN | STRONG_DOWN
+    val htfHigh: Double = 0.0,
+    val htfLow: Double = 0.0,
+    val fetchedAtMs: Long = 0L
+)
 
 data class MarketSnapshot(
     val symbol: String,
@@ -55,9 +63,16 @@ data class MarketSnapshot(
     val takerBuyVol: Double,
     val takerSellVol: Double,
     val closeTradeRatio: Double,
+    val dealsPerMin: Double,
     val bidWallUsd: Double,
     val askWallUsd: Double,
+    val maxBidWallUsd: Double,
+    val maxBidWallPrice: Double,
+    val maxAskWallUsd: Double,
+    val maxAskWallPrice: Double,
+    val spreadPct: Double,
     val orderbookImbalance: Double,
+    val htfContext: HtfContext = HtfContext(),
     val makerFeePct: Double = 0.0,
     val takerFeePct: Double = 0.0,
     val isZeroFee: Boolean = true,
@@ -77,6 +92,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val contractSpecCache = ConcurrentHashMap<String, ContractSpec>()
     private val spotVolCache = ConcurrentHashMap<String, Pair<Long, Double>>()
+    private val htfCache = ConcurrentHashMap<String, HtfContext>()
     @Volatile
     private var lastBulkSpecSyncMs: Long = 0L
 
@@ -84,7 +100,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
         if (!shield.acquirePublicSlot()) return null
         val builder = Request.Builder()
             .url(url)
-            .header("User-Agent", "FlipPulseAI/1.7")
+            .header("User-Agent", "FlipPulseAI/2.1.0")
             .get()
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
@@ -117,10 +133,6 @@ class MexcApiClient(private val shield: AntiBanShield) {
         )
     }
 
-    /**
-     * Loads ALL MEXC USDT perpetual contract specs & LIVE Maker/Taker fees in ONE single REST call!
-     * Automatically refreshes every 30 minutes so fee tier changes on MEXC are caught immediately.
-     */
     fun prefetchAllContractSpecs(force: Boolean = false): Int {
         val now = System.currentTimeMillis()
         if (!force && contractSpecCache.size >= 30 && (now - lastBulkSpecSyncMs) < 1_800_000L) {
@@ -128,23 +140,30 @@ class MexcApiClient(private val shield: AntiBanShield) {
         }
         val json = getJson("$futuresBase/api/v1/contract/detail") ?: return contractSpecCache.size
         val arr = json.optJSONArray("data") ?: return contractSpecCache.size
-        var loaded = 0
+        val freshSpecs = HashMap<String, ContractSpec>(arr.length())
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
-            if (item.optInt("state", 0) != 0) continue // 0 = enabled/active on MEXC
+            if (item.optInt("state", 0) != 0) continue
             if (!item.optString("quoteCoin", "").equals("USDT", ignoreCase = true)) continue
             val spec = parseContractSpecObject(item) ?: continue
-            contractSpecCache[spec.symbol] = spec
-            loaded++
+            freshSpecs[spec.symbol] = spec
         }
-        if (loaded > 0) lastBulkSpecSyncMs = now
-        return loaded
+        if (freshSpecs.size >= 20) {
+            // Atomic replacement removes delisted / suspended contracts cleanly over 30-day uptime!
+            contractSpecCache.keys.retainAll(freshSpecs.keys)
+            contractSpecCache.putAll(freshSpecs)
+            lastBulkSpecSyncMs = now
+        }
+        return freshSpecs.size
     }
 
-    /**
-     * Returns up to [limit] verified 0-Fee (or 0% Maker) USDT perpetuals directly from MEXC's live contract catalog,
-     * prioritizing liquid Tier-1/Tier-2/Tier-3 flip pairs first.
-     */
+    fun pruneStaleCaches(activeSymbols: Set<String>) {
+        val now = System.currentTimeMillis()
+        val spotActive = activeSymbols.map { it.replace("_", "") }.toSet()
+        spotVolCache.entries.removeIf { it.key !in spotActive && (now - it.value.first) > 3_600_000L }
+        htfCache.entries.removeIf { it.key !in activeSymbols && (now - it.value.fetchedAtMs) > 3_600_000L }
+    }
+
     fun discoverZeroFeeSymbols(limit: Int = 30): Pair<List<String>, String> {
         prefetchAllContractSpecs(force = true)
         val preferredOrder = listOf(
@@ -165,7 +184,6 @@ class MexcApiClient(private val shield: AntiBanShield) {
             return fullZero.take(limit) to "Знайдено ${fullZero.size} монет з 0% Maker / 0% Taker на MEXC — обрано топ-$limit"
         }
 
-        // Fallback supplement: 0% Maker pairs (lowest Taker fee next) if MEXC currently lists fewer than 30 full 0/0 pairs
         val zeroMaker = contractSpecCache.values
             .filter { it.symbol.endsWith("_USDT") && it.makerFeeRate <= 0.000001 && it.symbol !in fullZero }
             .sortedWith(compareBy<ContractSpec> { it.takerFeeRate }.thenBy { preferredIdx[it.symbol] ?: 9999 })
@@ -202,6 +220,69 @@ class MexcApiClient(private val shield: AntiBanShield) {
         return spec
     }
 
+    /**
+     * Fetches real 1-hour (Min60) MEXC klines (cached 90s per symbol) to compute true Higher-Timeframe
+     * trend bias & 24h HTF High/Low liquidity edges without burning REST quota.
+     */
+    fun getHtfContext(symbol: String): HtfContext {
+        val now = System.currentTimeMillis()
+        htfCache[symbol]?.let { cached ->
+            if (now - cached.fetchedAtMs < 300_000L) return cached
+        }
+        val json = getJson("$futuresBase/api/v1/contract/kline/$symbol?interval=Min60") ?: return htfCache[symbol] ?: HtfContext()
+        val kData = json.optJSONObject("data") ?: return htfCache[symbol] ?: HtfContext()
+        val closes = kData.optJSONArray("close") ?: return htfCache[symbol] ?: HtfContext()
+        val highs = kData.optJSONArray("high") ?: return htfCache[symbol] ?: HtfContext()
+        val lows = kData.optJSONArray("low") ?: return htfCache[symbol] ?: HtfContext()
+        val n = closes.length()
+        if (n < 25) return htfCache[symbol] ?: HtfContext()
+
+        val start = (n - 40).coerceAtLeast(0)
+        val cList = ArrayList<Double>(n - start)
+        var hi24 = Double.NEGATIVE_INFINITY
+        var lo24 = Double.POSITIVE_INFINITY
+        for (i in start until n) {
+            val c = closes.optDouble(i, 0.0)
+            if (c > 0.0 && c.isFinite()) cList.add(c)
+            if (i >= n - 24) {
+                val h = highs.optDouble(i, 0.0)
+                val l = lows.optDouble(i, 0.0)
+                if (h > hi24) hi24 = h
+                if (l > 0.0 && l < lo24) lo24 = l
+            }
+        }
+        if (cList.size < 21) return htfCache[symbol] ?: HtfContext()
+
+        // Compute EMA(9) vs EMA(21) on real 1h closes + 6h directional efficiency
+        fun emaLast(list: List<Double>, p: Int): Double {
+            val k = 2.0 / (p + 1.0)
+            var e = list[0]
+            for (i in 1 until list.size) e = list[i] * k + e * (1.0 - k)
+            return e
+        }
+        val e9 = emaLast(cList, 9)
+        val e21 = emaLast(cList, 21)
+        val lastC = cList.last()
+        val ref6 = cList[(cList.size - 7).coerceAtLeast(0)]
+        val move6hPct = if (ref6 > 0.0) ((lastC - ref6) / ref6) * 100.0 else 0.0
+
+        val bias = when {
+            e9 > e21 * 1.003 && move6hPct >= 1.8 -> "STRONG_UP"
+            e9 > e21 * 1.001 && move6hPct >= 0.4 -> "UP"
+            e9 < e21 * 0.997 && move6hPct <= -1.8 -> "STRONG_DOWN"
+            e9 < e21 * 0.999 && move6hPct <= -0.4 -> "DOWN"
+            else -> "NEUTRAL"
+        }
+        val ctx = HtfContext(
+            bias = bias,
+            htfHigh = if (hi24.isFinite()) hi24 else 0.0,
+            htfLow = if (lo24.isFinite()) lo24 else 0.0,
+            fetchedAtMs = now
+        )
+        htfCache[symbol] = ctx
+        return ctx
+    }
+
     fun roundToTick(price: Double, spec: ContractSpec): Double {
         if (!price.isFinite() || price <= 0.0) return 0.0
         val ticks = (price / spec.priceUnit).roundToLong()
@@ -217,7 +298,16 @@ class MexcApiClient(private val shield: AntiBanShield) {
     }
 
     fun fetchMarketSnapshot(symbol: String, interval: String, wsTick: LiveTick? = null): MarketSnapshot? {
-        // 1. Futures Klines
+        // Pre-check exact REST quota needed so we NEVER half-fetch and inject fake 0.0 walls/deals!
+        val preNow = System.currentTimeMillis()
+        val hasFreshWsFull = wsTick != null && (preNow - wsTick.updatedAtMs < 6_000L) && wsTick.hasFullOiData
+        val spotKeyPre = symbol.replace("_", "")
+        val needSpotPre = spotVolCache[spotKeyPre]?.let { preNow - it.first >= 180_000L } ?: true
+        val needHtfPre = htfCache[symbol]?.let { preNow - it.fetchedAtMs >= 300_000L } ?: true
+        val neededSlots = 3 + (if (hasFreshWsFull) 0 else 1) + (if (needSpotPre) 1 else 0) + (if (needHtfPre) 1 else 0)
+        if (shield.remainingPublicSlots() < neededSlots) return null
+
+        // 1. Real Futures Klines
         val klineUrl = "$futuresBase/api/v1/contract/kline/$symbol?interval=$interval"
         val klineJson = getJson(klineUrl) ?: return null
         val kData = klineJson.optJSONObject("data") ?: return null
@@ -260,7 +350,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
         val takerFeePct = spec?.takerFeePct ?: 0.02
         val isZeroFee = spec?.isZeroFee ?: false
 
-        // 2. Futures Ticker (prefer fresh WS tick with full OI & amount24)
+        // 2. Real Futures Ticker (OI + Funding + 24h Amount)
         val nowMs = System.currentTimeMillis()
         val freshWs = wsTick?.takeIf { nowMs - it.updatedAtMs < 6_000L && it.lastPrice > 0.0 }
         val lastPrice: Double
@@ -291,10 +381,10 @@ class MexcApiClient(private val shield: AntiBanShield) {
             low = minOf(lastC.low, lastPrice)
         )
 
-        // 3. Spot 24h Ticker cached for 90s (saves REST quota across 30 coins)
+        // 3. Real Spot 24h Volume (90s cache; ZERO fake fallback if spot unavailable!)
         val spotSym = symbol.replace("_", "")
         val cachedSpot = spotVolCache[spotSym]
-        val spotQuoteVol = if (cachedSpot != null && nowMs - cachedSpot.first < 90_000L) {
+        val spotQuoteVol = if (cachedSpot != null && nowMs - cachedSpot.first < 180_000L) {
             cachedSpot.second
         } else {
             val spotJson = getJson("$spotBase/api/v3/ticker/24hr?symbol=$spotSym")
@@ -306,15 +396,18 @@ class MexcApiClient(private val shield: AntiBanShield) {
         val futSpotRatio = if (spotAvailable) {
             (futuresAmt24h / spotQuoteVol).coerceIn(0.1, 50.0)
         } else {
-            3.5
+            0.0 // Honest 0.0 -> UI displays N/A (zero imitation!)
         }
 
-        // 4. Recent Futures Deals -> true USD + O==2 closing/liquidation ratio
+        // 4. Real Recent Deals -> true USD Buy/Sell + O==2 Closing/Liq Ratio + Real Deals/Min Velocity!
         var takerBuy = 0.0
         var takerSell = 0.0
         var closeVol = 0.0
         var totalDealVol = 0.0
-        val dealsJson = getJson("$futuresBase/api/v1/contract/deals/$symbol?limit=100")
+        var minDealTs = Long.MAX_VALUE
+        var maxDealTs = 0L
+        var validDeals = 0
+        val dealsJson = getJson("$futuresBase/api/v1/contract/deals/$symbol?limit=100") ?: return null
         val dealsArr = dealsJson?.optJSONArray("data")
         if (dealsArr != null) {
             for (i in 0 until dealsArr.length()) {
@@ -323,26 +416,83 @@ class MexcApiClient(private val shield: AntiBanShield) {
                 val v = d.optDouble("v", 0.0)
                 val side = d.optInt("T", 1)
                 val openCloseFlag = d.optInt("O", 3)
+                val ts = d.optLong("t", 0L)
                 val notional = p * v * contractSize
                 if (!notional.isFinite() || notional <= 0.0) continue
+                validDeals++
+                if (ts > 0L) {
+                    if (ts < minDealTs) minDealTs = ts
+                    if (ts > maxDealTs) maxDealTs = ts
+                }
                 if (side == 1) takerBuy += notional else takerSell += notional
                 totalDealVol += notional
                 if (openCloseFlag == 2) closeVol += notional
             }
         }
         val closeTradeRatio = if (totalDealVol > 0.0) (closeVol / totalDealVol).coerceIn(0.0, 1.0) else 0.0
+        val dealsPerMin = if (validDeals >= 5 && maxDealTs > minDealTs) {
+            val spanMin = ((maxDealTs - minDealTs) / 60_000.0).coerceAtLeast(0.05)
+            (validDeals / spanMin).coerceIn(0.0, 2000.0)
+        } else if (validDeals > 0) {
+            validDeals.toDouble()
+        } else {
+            0.0
+        }
 
-        // 5. Orderbook Depth (Top 20) -> true USD
-        var bidWall = 0.0
-        var askWall = 0.0
-        val depthJson = getJson("$futuresBase/api/v1/contract/depth/$symbol?limit=20")
+        // 5. Real L2 Orderbook Depth (TOP 50 LEVELS) -> exact strongest Bid/Ask Wall Price & USD + Real Spread %!
+        var bidTotal = 0.0
+        var askTotal = 0.0
+        var maxBidUsd = 0.0
+        var maxBidPrice = 0.0
+        var maxAskUsd = 0.0
+        var maxAskPrice = 0.0
+        var bestBid = 0.0
+        var bestAsk = 0.0
+
+        val depthJson = getJson("$futuresBase/api/v1/contract/depth/$symbol?limit=50") ?: return null
         val dData = depthJson?.optJSONObject("data")
         if (dData != null) {
-            bidWall = sumBookUsd(dData.optJSONArray("bids"), contractSize)
-            askWall = sumBookUsd(dData.optJSONArray("asks"), contractSize)
+            val bids = dData.optJSONArray("bids")
+            if (bids != null) {
+                for (i in 0 until bids.length()) {
+                    val row = bids.optJSONArray(i) ?: continue
+                    val p = row.optDouble(0, 0.0)
+                    val q = row.optDouble(1, 0.0)
+                    val usd = p * q * contractSize
+                    if (!usd.isFinite() || usd <= 0.0 || p <= 0.0) continue
+                    if (i == 0 || p > bestBid) bestBid = p
+                    bidTotal += usd
+                    if (usd > maxBidUsd) {
+                        maxBidUsd = usd
+                        maxBidPrice = p
+                    }
+                }
+            }
+            val asks = dData.optJSONArray("asks")
+            if (asks != null) {
+                for (i in 0 until asks.length()) {
+                    val row = asks.optJSONArray(i) ?: continue
+                    val p = row.optDouble(0, 0.0)
+                    val q = row.optDouble(1, 0.0)
+                    val usd = p * q * contractSize
+                    if (!usd.isFinite() || usd <= 0.0 || p <= 0.0) continue
+                    if (i == 0 || (bestAsk == 0.0 || p < bestAsk)) bestAsk = p
+                    askTotal += usd
+                    if (usd > maxAskUsd) {
+                        maxAskUsd = usd
+                        maxAskPrice = p
+                    }
+                }
+            }
         }
-        val obTotal = bidWall + askWall
-        val obImbalance = if (obTotal > 0.0) ((bidWall - askWall) / obTotal).coerceIn(-1.0, 1.0) else 0.0
+        val obTotal = bidTotal + askTotal
+        val obImbalance = if (obTotal > 0.0) ((bidTotal - askTotal) / obTotal).coerceIn(-1.0, 1.0) else 0.0
+        val spreadPct = if (bestBid > 0.0 && bestAsk >= bestBid) {
+            ((bestAsk - bestBid) / bestBid) * 100.0
+        } else 0.0
+
+        // 6. Real HTF (1h) Context (90s cached)
+        val htfCtx = getHtfContext(symbol)
 
         return MarketSnapshot(
             symbol = symbol,
@@ -358,27 +508,21 @@ class MexcApiClient(private val shield: AntiBanShield) {
             takerBuyVol = takerBuy,
             takerSellVol = takerSell,
             closeTradeRatio = closeTradeRatio,
-            bidWallUsd = bidWall,
-            askWallUsd = askWall,
+            dealsPerMin = dealsPerMin,
+            bidWallUsd = bidTotal,
+            askWallUsd = askTotal,
+            maxBidWallUsd = maxBidUsd,
+            maxBidWallPrice = maxBidPrice,
+            maxAskWallUsd = maxAskUsd,
+            maxAskWallPrice = maxAskPrice,
+            spreadPct = spreadPct,
             orderbookImbalance = obImbalance,
+            htfContext = htfCtx,
             makerFeePct = makerFeePct,
             takerFeePct = takerFeePct,
             isZeroFee = isZeroFee,
             fetchedAtMs = System.currentTimeMillis()
         )
-    }
-
-    private fun sumBookUsd(arr: JSONArray?, contractSize: Double): Double {
-        if (arr == null) return 0.0
-        var sum = 0.0
-        for (i in 0 until arr.length()) {
-            val row = arr.optJSONArray(i) ?: continue
-            val price = row.optDouble(0, 0.0)
-            val qtyContracts = row.optDouble(1, 0.0)
-            val prod = price * qtyContracts * contractSize
-            if (prod.isFinite() && prod > 0.0) sum += prod
-        }
-        return sum
     }
 
     private fun hmacSha256Hex(secret: String, data: String): String {
@@ -492,7 +636,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
                 val parsed = try { JSONObject(raw) } catch (_: Exception) { null }
                 if (resp.isSuccessful && parsed?.optBoolean("success", false) == true) {
                     val orderId = parsed.optString("data", "ok")
-                    shield.recordOrderPlaced(symbol, orderId)
+                    shield.recordOrderPlaced(symbol, orderId, if (isLong) "LONG" else "SHORT")
                     true to "Post-Only Futures #$orderId (${volContracts} контр. @ $price) виставлено"
                 } else {
                     false to "Відмова MEXC Futures (${resp.code}): ${raw.take(140)}"
@@ -545,7 +689,7 @@ class MexcApiClient(private val shield: AntiBanShield) {
                 val raw = resp.body?.string() ?: ""
                 if (resp.isSuccessful) {
                     val oid = try { JSONObject(raw).optString("orderId", "spot_ok") } catch (_: Exception) { "spot_ok" }
-                    shield.recordOrderPlaced(symbol, oid)
+                    shield.recordOrderPlaced(symbol, oid, if (isBuy) "LONG" else "SHORT")
                     true to "Spot LIMIT_MAKER #$oid виставлено"
                 } else {
                     false to "Відмова MEXC Spot (${resp.code}): ${raw.take(140)}"

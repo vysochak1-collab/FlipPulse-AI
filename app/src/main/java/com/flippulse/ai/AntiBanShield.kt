@@ -1,6 +1,8 @@
 package com.flippulse.ai
 
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -12,7 +14,7 @@ data class ShieldDecision(
     val recommendedDelayMs: Long = 0L
 )
 
-class AntiBanShield {
+class AntiBanShield(private val store: SecureKeyStore? = null) {
 
     private val requestTimestamps = CopyOnWriteArrayList<Long>()
     private val orderTimestamps = CopyOnWriteArrayList<Long>()
@@ -25,13 +27,43 @@ class AntiBanShield {
     @Volatile
     var dailyKillTriggered: Boolean = false
     @Volatile
-    var lastResetDay: Long = System.currentTimeMillis() / 86_400_000L
+    var lastResetDayKey: String = currentLocalDayKey()
 
     private val maxReqPer10Sec = 18
     private val minOrderLifetimeMs = 8_000L
 
+    init {
+        if (store != null) {
+            val savedDay = store.loadDailyShieldDayKey()
+            val today = currentLocalDayKey()
+            if (savedDay == today) {
+                lastResetDayKey = savedDay
+                dailyPnlPct = store.loadDailyShieldPnl()
+                dailyKillTriggered = store.loadDailyShieldKill()
+            } else {
+                lastResetDayKey = today
+                dailyPnlPct = 0.0
+                dailyKillTriggered = false
+                store.saveDailyShieldState(today, 0.0, false)
+            }
+        }
+    }
+
+    private fun currentLocalDayKey(): String =
+        SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+
+    private fun persistDailyState() {
+        store?.saveDailyShieldState(lastResetDayKey, dailyPnlPct, dailyKillTriggered)
+    }
+
     private fun fmt(v: Double, dec: Int = 2): String =
         if (v.isFinite()) "%.${dec}f".format(Locale.US, v) else "0.00"
+
+    @Synchronized
+    fun remainingPublicSlots(): Int {
+        pruneOldEntries()
+        return (maxReqPer10Sec - requestTimestamps.size).coerceAtLeast(0)
+    }
 
     @Synchronized
     fun acquirePublicSlot(): Boolean {
@@ -57,21 +89,21 @@ class AntiBanShield {
         val killLimit = settings.optDouble("dailyKillSwitchPct", 3.0)
         if (dailyKillTriggered || dailyPnlPct <= -killLimit) {
             dailyKillTriggered = true
+            persistDailyState()
             return ShieldDecision(
                 false,
                 "Kill-Switch активний: денна просадка ${fmt(dailyPnlPct, 2)}% (ліміт -${fmt(killLimit, 1)}%)"
             )
         }
 
-        val maxPerHour = settings.optInt("maxOrdersPerHour", 6)
+        val maxPerHour = settings.optInt("maxOrdersPerHour", 10)
         if (orderTimestamps.size >= maxPerHour) {
             return ShieldDecision(
                 false,
-                "Анти-Бан ліміт: $maxPerHour ордерів/год досягнуто (захист від HFT-тригера)"
+                "Анти-Бан ліміт: $maxPerHour сигналів/год досягнуто"
             )
         }
 
-        // Same-direction correlation guard: max 2 trades in the same direction within 15 min
         if (direction == "LONG" || direction == "SHORT") {
             val cutoff15m = System.currentTimeMillis() - 900_000L
             val sameDirRecent = directionHistory.count { it.first >= cutoff15m && it.second == direction }
@@ -134,6 +166,7 @@ class AntiBanShield {
         }
     }
 
+    @Synchronized
     fun recordDailyPnlDelta(deltaPct: Double, killLimitPct: Double) {
         if (!deltaPct.isFinite()) return
         checkDailyReset()
@@ -141,19 +174,25 @@ class AntiBanShield {
         if (dailyPnlPct <= -killLimitPct) {
             dailyKillTriggered = true
         }
+        persistDailyState()
     }
 
+    @Synchronized
     fun resetKillSwitch() {
         dailyKillTriggered = false
         dailyPnlPct = 0.0
+        lastResetDayKey = currentLocalDayKey()
+        persistDailyState()
     }
 
+    @Synchronized
     private fun checkDailyReset() {
-        val today = System.currentTimeMillis() / 86_400_000L
-        if (today != lastResetDay) {
-            lastResetDay = today
+        val today = currentLocalDayKey()
+        if (today != lastResetDayKey) {
+            lastResetDayKey = today
             dailyPnlPct = 0.0
             dailyKillTriggered = false
+            persistDailyState()
         }
     }
 
@@ -162,16 +201,20 @@ class AntiBanShield {
         requestTimestamps.removeAll { now - it > 10_000L }
         orderTimestamps.removeAll { now - it > 3_600_000L }
         directionHistory.removeAll { now - it.first > 900_000L }
+        // Prevent 7-day unbounded map growth
+        orderCreatedAtMs.entries.removeIf { now - it.value > 3_600_000L }
+        symbolLastTradeMs.entries.removeIf { now - it.value > 86_400_000L }
     }
 
     fun toJson(settings: JSONObject): JSONObject {
+        checkDailyReset()
         pruneOldEntries()
         val safeDaily = if (dailyPnlPct.isFinite()) dailyPnlPct else 0.0
         return JSONObject().apply {
             put("reqLast10s", requestTimestamps.size)
             put("maxReqPer10s", maxReqPer10Sec)
             put("ordersLastHour", orderTimestamps.size)
-            put("maxOrdersPerHour", settings.optInt("maxOrdersPerHour", 6))
+            put("maxOrdersPerHour", settings.optInt("maxOrdersPerHour", 10))
             put("dailyPnlPct", safeDaily)
             put("dailyKillSwitchPct", settings.optDouble("dailyKillSwitchPct", 3.0))
             put("dailyKillTriggered", dailyKillTriggered)

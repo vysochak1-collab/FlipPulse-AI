@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -36,35 +38,60 @@ class FlipMonitorService : Service() {
     private var scanJob: Job? = null
 
     private lateinit var store: SecureKeyStore
+    private lateinit var db: FlipDatabase
     private lateinit var shield: AntiBanShield
     private lateinit var api: MexcApiClient
     private lateinit var ai: FlipAiEngine
     private lateinit var telegram: TelegramNotifier
     private lateinit var updater: GitHubUpdater
+    private lateinit var floatingHud: FloatingHudOverlay
     private lateinit var wsStream: MexcWsStream
     private lateinit var pcBridge: PcBridgeServer
-    private lateinit var floatingHud: FloatingHudOverlay
 
     private val snapshots = ConcurrentHashMap<String, MarketSnapshot>()
     private val signals = ConcurrentHashMap<String, FlipSignal>()
     private val liveLogs = CopyOnWriteArrayList<JSONObject>()
-    private val activePositions = CopyOnWriteArrayList<JSONObject>()
-    private val closedTrades = CopyOnWriteArrayList<JSONObject>()
-    private val positionLock = Any()
 
-    // Real-time WebSocket Priority Queue: jumps any coin touching its sweep zone to the FRONT (< 1s!)
+    // STRICTLY SEPARATED LISTS (persisted in SQLite FlipDatabase!)
+    private val openRealTrades = CopyOnWriteArrayList<JSONObject>()
+    private val closedRealTrades = CopyOnWriteArrayList<JSONObject>()
+    private val watchingLimits = CopyOnWriteArrayList<JSONObject>()
+    private val openSimTrades = CopyOnWriteArrayList<JSONObject>()
+    private val closedSimTrades = CopyOnWriteArrayList<JSONObject>()
+
+    private val realLock = Any()
+    private val watchLock = Any()
+    private val simLock = Any()
+
     private val priorityQueue = ConcurrentLinkedQueue<String>()
     private val lastPriorityQueuedMs = ConcurrentHashMap<String, Long>()
     private val lastPrepareAlertMs = ConcurrentHashMap<String, Long>()
+    private val lastTradeAdviceAlertMs = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val tradeAlertRepeatCount = ConcurrentHashMap<String, Int>()
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastFgNotifUpdateMs: Long = 0L
 
     @Volatile
     var btcContext: BtcContext = BtcContext()
     @Volatile
-    var currentBotStage: String = "Ініціалізація сканера..."
+    var currentBotStage: String = "Ініціалізація FlipPulse v2.0..."
     @Volatile
     var isScanning: Boolean = true
     @Volatile
     private var forceActiveRefresh: Boolean = false
+    @Volatile
+    private var wakeScanLoop: Boolean = false
+    @Volatile
+    private var cachedSettings: JSONObject = SecureKeyStore.defaultSettings()
+    @Volatile
+    private var cachedDbStats: JSONObject = JSONObject()
+    @Volatile
+    private var cachedRealStats: JSONObject = JSONObject()
+    @Volatile
+    private var lastDbCacheRefreshMs: Long = 0L
+    @Volatile
+    private var lastHudTickMs: Long = 0L
 
     private fun fmt(v: Double, dec: Int = 4): String =
         if (v.isFinite()) "%.${dec}f".format(Locale.US, v) else "0.0"
@@ -75,13 +102,29 @@ class FlipMonitorService : Service() {
         super.onCreate()
         instance = this
         store = SecureKeyStore(applicationContext)
-        shield = AntiBanShield()
+        cachedSettings = store.loadSettings()
+        db = FlipDatabase(applicationContext)
+        shield = AntiBanShield(store)
         api = MexcApiClient(shield)
-        ai = FlipAiEngine(store)
+        ai = FlipAiEngine(store, db)
         telegram = TelegramNotifier()
         updater = GitHubUpdater(applicationContext)
         floatingHud = FloatingHudOverlay(applicationContext)
-        loadSavedTrades()
+
+        // Restore persistent SQLite state (real trades & active limits survive restarts!)
+        openRealTrades.addAll(db.loadRealTrades("OPEN", 50))
+        closedRealTrades.addAll(db.loadRealTrades("CLOSED", 100))
+        watchingLimits.addAll(db.loadActiveWatchingLimits())
+        openSimTrades.addAll(db.loadSimTrades("OPEN", 30))
+        closedSimTrades.addAll(db.loadSimTrades("CLOSED", 50))
+        try {
+            cachedDbStats = db.getStatsJson()
+            cachedRealStats = db.getRealStatsSummary()
+            lastDbCacheRefreshMs = System.currentTimeMillis()
+        } catch (_: Exception) {
+            refreshDbCachesAsync(force = true)
+        }
+
         createNotificationChannels()
 
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -92,47 +135,54 @@ class FlipMonitorService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIF_FOREGROUND_ID,
-            buildForegroundNotification("WebSocket + 0-Fee радар MEXC активний..."),
+            buildForegroundNotification("FlipPulse v2.0: реальний моніторинг MEXC..."),
             fgType
         )
 
-        // Start official public MEXC WebSocket stream (all coins live in < 1s, 0 REST quota!)
         wsStream = MexcWsStream(
             onTick = { tick -> handleLiveWsTick(tick) },
-            onStatus = { connected, msg ->
-                addLog(if (connected) "SYSTEM" else "WARN", msg)
-            }
+            onStatus = { connected, msg -> addLog(if (connected) "SYSTEM" else "WARN", msg) }
         )
         syncWsWatchlist(store.loadSettings())
         wsStream.start()
+        registerNetworkRecoveryCallback()
 
-        // Start optional local Wi-Fi PC Bridge server on port 8787
         pcBridge = PcBridgeServer(
             context = applicationContext,
             port = 8787,
             stateProvider = { getUiStateJson() },
+            actionHandler = { action, sym -> handlePcAction(action, sym) },
             onLog = { msg -> addLog("SYSTEM", msg) }
         )
         if (store.loadSettings().optBoolean("pcBridgeEnabled", true)) {
             pcBridge.start()
         }
 
-        addLog("SYSTEM", "FlipPulse AI v${BuildConfig.VERSION_NAME} запущено. WS + PC Bridge + 2-Stage Радар")
+        addLog("SYSTEM", "FlipPulse AI v${BuildConfig.VERSION_NAME} запущено · SQLite: ${openRealTrades.size} реал. угод, ${watchingLimits.size} ліміток")
         startScanLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         super.onDestroy()
         instance = null
         scanJob?.cancel()
+        unregisterNetworkRecoveryCallback()
         try { wsStream.stop() } catch (_: Exception) {}
         try { pcBridge.stop() } catch (_: Exception) {}
         try { floatingHud.hide() } catch (_: Exception) {}
+        try { db.close() } catch (_: Exception) {}
         scope.cancel()
+    }
+
+    private fun handlePcAction(action: String, sym: String): Pair<Boolean, String> {
+        return when (action) {
+            "TAKE_REAL" -> takeRealTradeFromSignal(sym, 0.0)
+            "WATCH_LIMIT" -> addWatchingLimitFromSignal(sym, 0.0)
+            else -> false to "Невідома дія: $action"
+        }
     }
 
     private fun syncWsWatchlist(settings: JSONObject) {
@@ -140,42 +190,64 @@ class FlipMonitorService : Service() {
             .split(",")
             .map { it.trim().uppercase(Locale.US) }
             .filter { it.isNotEmpty() }
+            .toMutableSet()
+        // Always subscribe WebSocket to symbols with open real trades or active watched limits!
+        for (t in openRealTrades) list.add(t.optString("symbol"))
+        for (w in watchingLimits) list.add(w.optString("symbol"))
+        list.add("BTC_USDT")
         wsStream.updateWatchlist(list)
+        // Evict symbols removed from watchlist so memory stays bounded across 7+ days
+        snapshots.keys.retainAll(list)
+        signals.keys.retainAll(list)
+        ai.retainSymbols(list)
+        api.pruneStaleCaches(list)
     }
 
-    /**
-     * Runs on every WebSocket price tick (< 1s):
-     * 1) Updates live price & freshness/drift of any existing signal immediately
-     * 2) Checks open positions immediately
-     * 3) If ANY watchlist coin enters its liquidity approach/sweep zone, puts it into priorityQueue
-     *    for instant deep scan instead of waiting 60+ seconds!
-     */
     private fun handleLiveWsTick(tick: LiveTick) {
         val sym = tick.symbol
         val now = tick.updatedAtMs
-        val settings = store.loadSettings()
+        // FIX v2.0.1: Read volatile in-memory settings (eliminates 54,000+ JSON parses/hr on WS thread!)
+        val settings = cachedSettings
 
         // 1. Live freshness refresh on existing signal
         signals[sym]?.let { existing ->
             val maxDrift = settings.optDouble("maxEntryDriftPct", 0.25)
             val maxChase = settings.optDouble("maxChaseRatio", 0.42)
             val ttl = settings.optLong("signalTtlSec", 45L)
-            signals[sym] = ai.refreshSignalWithLiveTick(existing, tick.lastPrice, now, maxDrift, maxChase, ttl)
+            val updated = ai.refreshSignalWithLiveTick(existing, tick.lastPrice, now, maxDrift, maxChase, ttl)
+            signals[sym] = updated
+            if (floatingHud.isShowing && sym == settings.optString("activeSymbol", "BTC_USDT") && (now - lastHudTickMs) >= 1500L) {
+                lastHudTickMs = now
+                floatingHud.showOrUpdate(updated)
+            }
         }
 
-        // 2. Live position PnL/SL/TP/BE monitoring on WebSocket ticks
-        if (activePositions.any { it.optString("symbol") == sym }) {
-            checkOpenPositions(sym, tick.lastPrice, settings)
+        // 2. Live REAL TRADE monitoring (DB writes dispatched asynchronously off WS thread)
+        if (openRealTrades.any { it.optString("symbol") == sym }) {
+            monitorRealTradesForSymbol(sym, tick.lastPrice, settings)
         }
 
-        // 3. Priority trigger when price enters liquidity pool zone
-        if (isScanning && ai.isTickNearLiquidityPool(sym, tick.lastPrice)) {
+        // 3. Live WATCHING LIMIT monitoring
+        if (watchingLimits.any { it.optString("symbol") == sym }) {
+            monitorWatchingLimitsForSymbol(sym, tick.lastPrice, settings)
+        }
+
+        // 4. Isolated Simulator monitoring (ONLY if explicitly enabled)
+        if (settings.optBoolean("simModeEnabled", false) && openSimTrades.any { it.optString("symbol") == sym }) {
+            checkIsolatedSimPositions(sym, tick.lastPrice)
+        }
+
+        // 5. Priority deep-scan trigger (FIX v2.0.1: sets wakeScanLoop, NEVER overwrites forceActiveRefresh!)
+        val hasPriorityTrack = openRealTrades.any { it.optString("symbol") == sym } ||
+            watchingLimits.any { it.optString("symbol") == sym }
+        if (isScanning && (hasPriorityTrack || ai.isTickNearLiquidityPool(sym, tick.lastPrice))) {
+            val minGap = if (hasPriorityTrack) 6_000L else 10_000L
             val lastQueued = lastPriorityQueuedMs[sym] ?: 0L
-            if (now - lastQueued > 8_000L) {
+            if (now - lastQueued > minGap) {
                 lastPriorityQueuedMs[sym] = now
                 if (!priorityQueue.contains(sym)) {
                     priorityQueue.offer(sym)
-                    forceActiveRefresh = true
+                    wakeScanLoop = true
                 }
             }
         }
@@ -184,11 +256,10 @@ class FlipMonitorService : Service() {
     private fun startScanLoop() {
         scanJob?.cancel()
         scanJob = scope.launch {
-            // 1 single REST call loads contractSize, tick sizes, and LIVE Maker/Taker fees for all MEXC USDT pairs!
             try {
-                currentBotStage = "Завантаження тарифів та контрактів MEXC (1 запит)..."
+                currentBotStage = "Завантаження реальних контрактів і комісій MEXC..."
                 val loaded = api.prefetchAllContractSpecs()
-                if (loaded > 0) addLog("SYSTEM", "Завантажено $loaded контрактів MEXC з живими комісіями")
+                if (loaded > 0) addLog("SYSTEM", "Завантажено $loaded контрактів MEXC (живі комісії + тіки)")
             } catch (_: Exception) {
             }
             var idx = 0
@@ -198,12 +269,12 @@ class FlipMonitorService : Service() {
                     delay(1000)
                     continue
                 }
-                val settings = store.loadSettings()
+                val settings = cachedSettings
                 val activeSym = settings.optString("activeSymbol", "BTC_USDT")
                 val tf = settings.optString("timeframe", "Min5")
                 val btcCorrOn = settings.optBoolean("btcCorrEnabled", true)
                 val btcExempt = settings.optString("btcCorrExempt", "HYPE_USDT")
-                val minScore = settings.optInt("minAiScore", 72)
+                val minScore = settings.optInt("minAiScore", 74)
                 val maxDrift = settings.optDouble("maxEntryDriftPct", 0.25)
                 val maxChase = settings.optDouble("maxChaseRatio", 0.42)
                 val watchlist = settings.optString("watchlist", "BTC_USDT,ETH_USDT,SOL_USDT,HYPE_USDT")
@@ -212,22 +283,55 @@ class FlipMonitorService : Service() {
                     .filter { it.isNotEmpty() }
                     .ifEmpty { listOf("BTC_USDT") }
 
-                // Refresh bulk MEXC fee catalog every ~30 min automatically
                 if (idx > 0 && idx % 600 == 0) {
                     try { api.prefetchAllContractSpecs() } catch (_: Exception) {}
                 }
 
-                val prioritySym = priorityQueue.poll()
+                // Periodic cleanup of stale alert cooldown maps (prevents long-uptime memory growth)
+                if (idx > 0 && idx % 300 == 0) {
+                    val nowClean = System.currentTimeMillis()
+                    val cutoff = nowClean - 3_600_000L
+                    lastPrepareAlertMs.entries.removeIf { it.value < cutoff }
+                    lastTradeAdviceAlertMs.entries.removeIf { it.value.second < cutoff }
+                    if (openRealTrades.isEmpty()) tradeAlertRepeatCount.clear()
+                    lastPriorityQueuedMs.entries.removeIf { it.value < cutoff }
+                    // Auto-archive expired watching limits 15 min after TTL so zombie watches never clog 7-day scanning!
+                    synchronized(watchLock) {
+                        val staleWatches = watchingLimits.filter { w ->
+                            val exp = w.optLong("expiresAt", Long.MAX_VALUE)
+                            nowClean > exp + 900_000L
+                        }
+                        for (sw in staleWatches) {
+                            watchingLimits.remove(sw)
+                            sw.put("status", "EXPIRED")
+                            val copyW = JSONObject(sw.toString())
+                            scope.launch { db.upsertWatchingLimit(copyW) }
+                        }
+                        if (staleWatches.isNotEmpty()) {
+                            addLog("SYSTEM", "Авто-архівовано ${staleWatches.size} прострочених ліміток (>15хв після TTL)")
+                            refreshDbCachesAsync(force = true)
+                        }
+                    }
+                    if (idx % 3600 == 0) {
+                        scope.launch { db.pruneOldHistory() }
+                    }
+                }
+
+                // FIX v2.0.1: Only poll priorityQueue when we are ACTUALLY scanning it (ZERO dropped priority scans!)
+                wakeScanLoop = false
                 val btcStale = btcCorrOn && (System.currentTimeMillis() - btcContext.updatedAtMs > 45_000L)
-                // During startup warmup, prioritize uninitialized watchlist coins so all 30 liquidity pools warm up in ~60s!
                 val uninitializedSym = watchlist.firstOrNull { !snapshots.containsKey(it) }
 
+                var prioritySym: String? = null
                 val sym = when {
                     forceActiveRefresh -> {
                         forceActiveRefresh = false
                         activeSym
                     }
-                    prioritySym != null -> prioritySym
+                    priorityQueue.isNotEmpty() -> {
+                        prioritySym = priorityQueue.poll()
+                        prioritySym ?: activeSym
+                    }
                     btcStale && activeSym != "BTC_USDT" -> "BTC_USDT"
                     uninitializedSym != null && idx % 4 != 0 -> uninitializedSym
                     idx % 3 == 0 -> activeSym
@@ -237,9 +341,9 @@ class FlipMonitorService : Service() {
 
                 try {
                     currentBotStage = if (prioritySym != null) {
-                        "⚡ Пріоритетний скан $sym (підхід до рівня ліквідності)..."
+                        "⚡ Пріоритетний скан $sym (угода/лімітка/ліквідність)..."
                     } else {
-                        "Сканування $sym ($tf) · WS=${if (wsStream.isConnected) "LIVE" else "REST"}..."
+                        "Реальний аналіз $sym ($tf) · L2-50 + 1h HTF..."
                     }
                     val snap = api.fetchMarketSnapshot(sym, tf, wsStream.liveTicks[sym])
                     if (snap != null) {
@@ -262,18 +366,33 @@ class FlipMonitorService : Service() {
                             riskPerTradePct = settings.optDouble("riskPerTradePct", 2.0),
                             maxSafeLeverage = settings.optInt("maxSafeLeverage", 20),
                             maxMarginSharePct = settings.optDouble("maxMarginSharePct", 25.0),
-                            zeroFeeOnlyFilter = settings.optBoolean("zeroFeeOnlyFilter", false)
+                            zeroFeeOnlyFilter = settings.optBoolean("zeroFeeOnlyFilter", false),
+                            minAtrPct = settings.optDouble("minAtrPct", 0.16),
+                            maxSpreadPct = settings.optDouble("maxSpreadPct", 0.085),
+                            fundingGuardEnabled = settings.optBoolean("fundingGuardEnabled", true),
+                            weekendGuardEnabled = settings.optBoolean("weekendGuardEnabled", true),
+                            maxAtrPct = settings.optDouble("maxAtrPct", 1.80),
+                            toxicQuarantineEnabled = settings.optBoolean("toxicQuarantineEnabled", true),
+                            defensiveRiskEnabled = settings.optBoolean("defensiveRiskEnabled", true),
+                            rolling7dPnlPct = computeRolling7dPnlPct(settings),
+                            intradaySessionGuardEnabled = settings.optBoolean("intradaySessionGuardEnabled", true)
                         )
                         signals[sym] = sig
 
-                        checkOpenPositions(sym, snap.lastPrice, settings)
+                        // Update real trades, watching limits, and optional isolated simulator
+                        monitorRealTradesForSymbol(sym, snap.lastPrice, settings)
+                        monitorWatchingLimitsForSymbol(sym, snap.lastPrice, settings)
+                        if (settings.optBoolean("simModeEnabled", false)) {
+                            checkIsolatedSimPositions(sym, snap.lastPrice)
+                        }
+
                         evaluateSignalAction(sig, settings)
 
                         if (sym == activeSym && floatingHud.isShowing) {
                             floatingHud.showOrUpdate(sig)
                         }
                         if (sym == activeSym || prioritySym != null) {
-                            currentBotStage = "$sym · ${sig.signalStage} (${sig.freshnessStatus}) · AI=${sig.aiScore}% · BTC=${btcContext.bias}"
+                            currentBotStage = "$sym · ${sig.regime} · AI=${sig.aiScore}% · HTF=${sig.htfBias} · BTC=${btcContext.bias}"
                         }
                     } else {
                         currentBotStage = "Очікування безпечного слоту Anti-Ban ($sym)..."
@@ -282,27 +401,380 @@ class FlipMonitorService : Service() {
                     addLog("WARN", "Помилка скану $sym: ${e.message?.take(60)}")
                 }
 
-                // Faster yet Anti-Ban safe pacing (WS + Spot cache cut REST calls by 40%!)
-                val waitMs = if (priorityQueue.isNotEmpty()) 900L else (2100L + (idx % 3) * 250L)
+                maybeUpdateForegroundNotification()
+                val waitMs = if (priorityQueue.isNotEmpty()) 1400L else (2200L + (idx % 3) * 250L)
                 val chunks = (waitMs / 250L).toInt().coerceAtLeast(1)
                 for (c in 0 until chunks) {
-                    if (forceActiveRefresh || priorityQueue.isNotEmpty() || !isActive) break
+                    if (forceActiveRefresh || wakeScanLoop || !isActive) break
                     delay(250L)
                 }
             }
         }
     }
 
+    // ==================== REAL USER TRADES ("✅ ВЗЯВ УГОДУ") ====================
+
+    fun takeRealTradeFromSignal(symbol: String, customEntryPrice: Double = 0.0): Pair<Boolean, String> {
+        val st = store.loadSettings()
+        val sym = symbol.trim().uppercase(Locale.US).ifBlank { st.optString("activeSymbol", "BTC_USDT") }
+        val sig = signals[sym] ?: return false to "Ще немає даних по $sym — зачекай 2 секунди"
+        val dir = when {
+            sig.direction == "LONG" || sig.direction == "SHORT" -> sig.direction
+            sig.prepareSide == "LONG" || sig.prepareSide == "SHORT" -> sig.prepareSide
+            else -> return false to "По $sym зараз немає напрямку фліпу (SCAN). Обери монету з сигналом!"
+        }
+        val entry = if (customEntryPrice > 0.0) customEntryPrice else (if (sig.entryPrice > 0.0) sig.entryPrice else sig.livePrice)
+        if (entry <= 0.0) return false to "Немає актуальної ціни для $sym"
+
+        val isLong = dir == "LONG"
+        val rr = st.optDouble("rrTarget", 2.0)
+        val sl = if (sig.stopLoss > 0.0 && ((isLong && sig.stopLoss < entry) || (!isLong && sig.stopLoss > entry))) {
+            sig.stopLoss
+        } else {
+            val minSl = if (sym in setOf("BTC_USDT", "ETH_USDT", "BNB_USDT", "TRX_USDT")) 0.005 else 0.0065
+            if (isLong) entry * (1.0 - minSl) else entry * (1.0 + minSl)
+        }
+        val slDist = abs(entry - sl)
+        val tp1 = if (isLong) entry + slDist * (rr * 0.6) else entry - slDist * (rr * 0.6)
+        val tp2 = if (isLong) entry + slDist * rr else entry - slDist * rr
+        val plan = ai.computePositionPlan(
+            depositUsdt = st.optDouble("accountBalanceUsdt", 500.0),
+            riskPerTradePct = st.optDouble("riskPerTradePct", 2.0),
+            entryPrice = entry,
+            stopLoss = sl,
+            tp1 = tp1,
+            tp2 = tp2,
+            isLong = isLong,
+            maxUserLeverage = st.optInt("maxSafeLeverage", 20),
+            maxMarginSharePct = st.optDouble("maxMarginSharePct", 25.0),
+            makerFeePct = sig.makerFeePct,
+            takerFeePct = sig.takerFeePct
+        )
+
+        synchronized(realLock) {
+            if (openRealTrades.any { it.optString("symbol") == sym }) {
+                return false to "Реальна угода по $sym вже відслідковується!"
+            }
+            val trade = JSONObject().apply {
+                put("id", "real_${System.currentTimeMillis()}")
+                put("symbol", sym)
+                put("direction", dir)
+                put("entryPrice", safe(entry))
+                put("stopLoss", safe(sl))
+                put("initialSl", safe(sl))
+                put("tp1", safe(tp1))
+                put("tp2", safe(tp2))
+                put("marginUsdt", safe(plan.marginUsdt))
+                put("notionalUsdt", safe(plan.notionalUsdt))
+                put("leverage", plan.recommendedLeverage)
+                put("aiScore", sig.aiScore)
+                put("grade", sig.grade)
+                put("status", "OPEN")
+                put("beMoved", false)
+                put("currentPrice", safe(sig.livePrice.takeIf { it > 0.0 } ?: entry))
+                put("pnlUsdt", 0.0)
+                put("pnlPct", 0.0)
+                put("rMultiple", 0.0)
+                put("adviceCode", "HOLD")
+                put("adviceText", "🟢 Угоду взято в супровід · AI стежить за ордерфлоу")
+                put("features", JSONArray(sig.features.map { safe(it) }))
+                put("openedAt", System.currentTimeMillis())
+                put("closedAt", 0L)
+            }
+            openRealTrades.add(0, trade)
+            db.upsertRealTrade(trade)
+        refreshDbCachesAsync(force = true)
+            refreshDbCachesAsync(force = true)
+        }
+        // Automatically close any active watch on this symbol since user entered!
+        cancelWatchingBySymbol(sym, "TAKEN")
+        syncWsWatchlist(st)
+        addLog("LIVE", "✅ ВЗЯТО РЕАЛЬНУ УГОДУ: $sym $dir @ ${fmt(entry)} | SL ${fmt(sl)} | TP2 ${fmt(tp2)} (${plan.recommendedLeverage}x)")
+        sendTelegramTradeIfEnabled("✅ Взято реальну угоду", sym, dir, "Вхід: ${fmt(entry)} | SL: ${fmt(sl)} | TP2: ${fmt(tp2)} | ${plan.recommendedLeverage}x ($${fmt(plan.marginUsdt, 2)})", st)
+        return true to "Реальну угоду $sym $dir зафіксовано у сховищі!"
+    }
+
+    fun markRealTradeBreakeven(tradeId: String): Boolean {
+        synchronized(realLock) {
+            val t = openRealTrades.firstOrNull { it.optString("id") == tradeId } ?: return false
+            val isLong = t.optString("direction") == "LONG"
+            val entry = t.optDouble("entryPrice", 0.0)
+            val bePrice = if (isLong) entry * 1.0003 else entry * 0.9997
+            t.put("stopLoss", safe(bePrice))
+            t.put("beMoved", true)
+            t.put("adviceCode", "HOLD")
+            t.put("adviceText", "🛡 Стоп у безубитку (${fmt(bePrice)}) — тримаємо до TP2")
+            db.upsertRealTrade(t)
+            addLog("SIGNAL", "🛡 ${t.optString("symbol")}: стоп переведено в безубиток (${fmt(bePrice)})")
+            return true
+        }
+    }
+
+    fun closeRealTrade(tradeId: String, reason: String, customExitPrice: Double = 0.0): Boolean {
+        val trade = synchronized(realLock) {
+            val found = openRealTrades.firstOrNull { it.optString("id") == tradeId } ?: return false
+            openRealTrades.remove(found)
+            found
+        }
+        val sym = trade.optString("symbol")
+        val liveP = wsStream.liveTicks[sym]?.lastPrice ?: snapshots[sym]?.lastPrice ?: trade.optDouble("currentPrice", trade.optDouble("entryPrice"))
+        val exitP = if (customExitPrice > 0.0) customExitPrice else liveP
+        val isLong = trade.optString("direction") == "LONG"
+        val entry = trade.optDouble("entryPrice", exitP)
+        val initSl = trade.optDouble("initialSl", trade.optDouble("stopLoss", entry))
+        val slDist = abs(entry - initSl).coerceAtLeast(entry * 0.001)
+        val rawMove = if (isLong) exitP - entry else entry - exitP
+        val rMult = rawMove / slDist
+        val notional = trade.optDouble("notionalUsdt", 100.0)
+        val pnlUsdt = notional * (rawMove / entry.coerceAtLeast(1e-8))
+        val pnlPct = (rawMove / entry.coerceAtLeast(1e-8)) * 100.0 * trade.optInt("leverage", 5)
+        val isWin = rawMove > 0.0
+
+        trade.put("status", "CLOSED")
+        trade.put("exitPrice", safe(exitP))
+        trade.put("currentPrice", safe(exitP))
+        trade.put("closeReason", reason)
+        trade.put("pnlUsdt", safe(pnlUsdt))
+        trade.put("pnlPct", safe(pnlPct))
+        trade.put("rMultiple", safe(rMult))
+        trade.put("closedAt", System.currentTimeMillis())
+
+        db.upsertRealTrade(trade)
+        refreshDbCachesAsync(force = true)
+        closedRealTrades.add(0, trade)
+        if (closedRealTrades.size > 100) closedRealTrades.removeAt(closedRealTrades.size - 1)
+
+        // Train AI ONLY on verified REAL trade outcomes!
+        val fArr = trade.optJSONArray("features")
+        if (fArr != null && fArr.length() == 14) {
+            val feats = DoubleArray(14) { fArr.optDouble(it, 0.5) }
+            ai.learnFromOutcome(feats, isWin, rMult, sym)
+        }
+
+        val st = store.loadSettings()
+        val bal = st.optDouble("accountBalanceUsdt", 500.0).coerceAtLeast(10.0)
+        shield.recordDailyPnlDelta((pnlUsdt / bal) * 100.0, st.optDouble("dailyKillSwitchPct", 3.0))
+
+        val summary = "Закрито РЕАЛ $sym ($reason): ${if (pnlUsdt >= 0) "+" else ""}${fmt(pnlUsdt, 2)}$ (${if (rMult >= 0) "+" else ""}${fmt(rMult, 2)}R) · ШІ навчився!"
+        addLog(if (isWin) "WIN" else "LOSS", summary)
+        sendTelegramTradeIfEnabled(if (isWin) "✅ Реальна угода в ПЛЮС" else "❌ Реальна угода закрита", sym, trade.optString("direction"), summary, st)
+        return true
+    }
+
+    private fun monitorRealTradesForSymbol(symbol: String, price: Double, settings: JSONObject) {
+        if (!price.isFinite() || price <= 0.0) return
+        val sig = signals[symbol]
+        val now = System.currentTimeMillis()
+        synchronized(realLock) {
+            for (t in openRealTrades) {
+                if (t.optString("symbol") != symbol) continue
+                val isLong = t.optString("direction") == "LONG"
+                val entry = t.optDouble("entryPrice", price)
+                val initSl = t.optDouble("initialSl", t.optDouble("stopLoss", entry))
+                val slDist = abs(entry - initSl).coerceAtLeast(entry * 0.001)
+                val rawMove = if (isLong) price - entry else entry - price
+                val rMult = rawMove / slDist
+                val notional = t.optDouble("notionalUsdt", 100.0)
+                val pnlUsdt = notional * (rawMove / entry.coerceAtLeast(1e-8))
+                val pnlPct = (rawMove / entry.coerceAtLeast(1e-8)) * 100.0 * t.optInt("leverage", 5)
+
+                val advice = ai.evaluateRealTrade(t, price, sig, btcContext)
+                t.put("currentPrice", safe(price))
+                t.put("pnlUsdt", safe(pnlUsdt))
+                t.put("pnlPct", safe(pnlPct))
+                t.put("rMultiple", safe(rMult))
+                t.put("adviceCode", advice.code)
+                t.put("adviceText", "${advice.label}: ${advice.reason}")
+
+                // Alert user on important state changes (cooldown 60s per same code)
+                if (advice.code in setOf("MOVE_BE", "PARTIAL_50", "EXIT_NOW", "TP2_HIT", "SL_RISK")) {
+                    val tid = t.optString("id")
+                    val prev = lastTradeAdviceAlertMs[tid]
+                    val alertKey = "${tid}_${advice.code}"
+                    val repeats = tradeAlertRepeatCount[alertKey] ?: 0
+                    val maxRepeats = if (advice.code == "SL_RISK" || advice.code == "TP2_HIT") 3 else 5
+                    if (repeats < maxRepeats && (prev == null || prev.first != advice.code || (now - prev.second) > 120_000L)) {
+                        lastTradeAdviceAlertMs[tid] = advice.code to now
+                        tradeAlertRepeatCount[alertKey] = repeats + 1
+                        val snapCopy = JSONObject(t.toString())
+                        scope.launch { db.upsertRealTrade(snapCopy); refreshDbCachesAsync(force = true) }
+                        val alertMsg = "$symbol (${t.optString("direction")}): ${advice.reason}"
+                        addLog(if (advice.code == "EXIT_NOW" || advice.code == "SL_RISK") "WARN" else "SIGNAL", "${advice.label} · $alertMsg")
+                        if (settings.optBoolean("notificationsEnabled", true)) {
+                            sendSignalNotification("${advice.label} · $symbol", alertMsg)
+                        }
+                        sendTelegramTradeIfEnabled(advice.label, symbol, t.optString("direction"), alertMsg, settings)
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== WATCHING LIMITS ("⏳ ОЧІКУЮ / ЛІМІТКА") ====================
+
+    fun addWatchingLimitFromSignal(symbol: String, customLimitPrice: Double = 0.0): Pair<Boolean, String> {
+        val st = store.loadSettings()
+        val sym = symbol.trim().uppercase(Locale.US).ifBlank { st.optString("activeSymbol", "BTC_USDT") }
+        val sig = signals[sym] ?: return false to "Ще немає даних по $sym — зачекай 2 секунди"
+        if (sig.isDeadCoin) return false to "💀 $sym — мертва монета, краще не ставити лімітку!"
+
+        val dir = when {
+            sig.direction == "LONG" || sig.direction == "SHORT" -> sig.direction
+            sig.prepareSide == "LONG" || sig.prepareSide == "SHORT" -> sig.prepareSide
+            else -> if (abs(sig.livePrice - sig.swingLow) <= abs(sig.swingHigh - sig.livePrice)) "LONG" else "SHORT"
+        }
+        val isLong = dir == "LONG"
+        val limitP = when {
+            customLimitPrice > 0.0 -> customLimitPrice
+            sig.entryPrice > 0.0 -> sig.entryPrice
+            isLong && sig.swingLow > 0.0 -> sig.swingLow
+            !isLong && sig.swingHigh > 0.0 -> sig.swingHigh
+            else -> sig.livePrice
+        }
+        if (limitP <= 0.0) return false to "Немає ціни для лімітки по $sym"
+
+        val rr = st.optDouble("rrTarget", 2.0)
+        val minSl = if (sym in setOf("BTC_USDT", "ETH_USDT", "BNB_USDT", "TRX_USDT")) 0.005 else 0.0065
+        val sl = if (sig.stopLoss > 0.0 && ((isLong && sig.stopLoss < limitP) || (!isLong && sig.stopLoss > limitP))) {
+            sig.stopLoss
+        } else {
+            if (isLong) limitP * (1.0 - minSl) else limitP * (1.0 + minSl)
+        }
+        val slDist = abs(limitP - sl)
+        val tp1 = if (isLong) limitP + slDist * (rr * 0.6) else limitP - slDist * (rr * 0.6)
+        val tp2 = if (isLong) limitP + slDist * rr else limitP - slDist * rr
+        val plan = ai.computePositionPlan(
+            depositUsdt = st.optDouble("accountBalanceUsdt", 500.0),
+            riskPerTradePct = st.optDouble("riskPerTradePct", 2.0),
+            entryPrice = limitP,
+            stopLoss = sl,
+            tp1 = tp1,
+            tp2 = tp2,
+            isLong = isLong,
+            maxUserLeverage = st.optInt("maxSafeLeverage", 20),
+            maxMarginSharePct = st.optDouble("maxMarginSharePct", 25.0),
+            makerFeePct = sig.makerFeePct,
+            takerFeePct = sig.takerFeePct
+        )
+
+        val ttlMin = st.optInt("limitWatchTtlMin", 20).coerceIn(5, 180)
+        val now = System.currentTimeMillis()
+        val initWall = if (isLong) sig.bidWallUsd else sig.askWallUsd
+
+        // FIX v2.0.1: Mark any existing watching limit on this symbol as REPLACED in SQLite (no ghost rows on restart!)
+        cancelWatchingBySymbol(sym, "REPLACED")
+        val initDistPct = if (sig.livePrice > 0.0) (abs(sig.livePrice - limitP) / sig.livePrice) * 100.0 else 0.0
+        synchronized(watchLock) {
+            val watch = JSONObject().apply {
+                put("id", "watch_$now")
+                put("symbol", sym)
+                put("direction", dir)
+                put("limitPrice", safe(limitP))
+                put("stopLoss", safe(sl))
+                put("tp1", safe(tp1))
+                put("tp2", safe(tp2))
+                put("initWallUsd", safe(initWall))
+                put("curWallUsd", safe(initWall))
+                put("marginUsdt", safe(plan.marginUsdt))
+                put("notionalUsdt", safe(plan.notionalUsdt))
+                put("leverage", plan.recommendedLeverage)
+                put("aiScore", sig.aiScore)
+                put("verdict", "WAIT")
+                put("verdictReason", "⏳ Очікуємо підхід до ${fmt(limitP)} (TTL ${ttlMin}хв)")
+                put("distPct", safe(initDistPct))
+                put("initPrice", safe(sig.livePrice))
+                put("minDistPct", safe(initDistPct))
+                put("createdAt", now)
+                put("expiresAt", now + ttlMin * 60_000L)
+                put("status", "ACTIVE")
+                put("lastNotifiedVerdict", "")
+                put("features", JSONArray(sig.features.map { safe(it) }))
+            }
+            watchingLimits.add(0, watch)
+            db.upsertWatchingLimit(watch)
+            refreshDbCachesAsync(force = true)
+        }
+        syncWsWatchlist(st)
+        addLog("SIGNAL", "⏳ ОЧІКУЮ $sym $dir @ ${fmt(limitP)} (TTL ${ttlMin}хв) — бот попередить: ЗАХОДИТИ чи ВІДМІНА")
+        return true to "Поставлено на супровід: $sym $dir @ ${fmt(limitP)} (TTL ${ttlMin}хв)"
+    }
+
+    fun convertWatchToRealTrade(watchId: String): Pair<Boolean, String> {
+        val w = synchronized(watchLock) {
+            watchingLimits.firstOrNull { it.optString("id") == watchId }
+        } ?: return false to "Лімітку не знайдено"
+        return takeRealTradeFromSignal(w.optString("symbol"), w.optDouble("limitPrice", 0.0))
+    }
+
+    fun cancelWatchingLimit(watchId: String): Boolean {
+        synchronized(watchLock) {
+            val w = watchingLimits.firstOrNull { it.optString("id") == watchId } ?: return false
+            watchingLimits.remove(w)
+            w.put("status", "CANCELLED")
+            db.upsertWatchingLimit(w)
+            addLog("SYSTEM", "❌ Знято очікування/лімітку по ${w.optString("symbol")}")
+            return true
+        }
+    }
+
+    private fun cancelWatchingBySymbol(symbol: String, finalStatus: String) {
+        synchronized(watchLock) {
+            val matched = watchingLimits.filter { it.optString("symbol") == symbol }
+            for (w in matched) {
+                watchingLimits.remove(w)
+                w.put("status", finalStatus)
+                db.upsertWatchingLimit(w)
+            }
+        }
+    }
+
+    private fun monitorWatchingLimitsForSymbol(symbol: String, price: Double, settings: JSONObject) {
+        if (!price.isFinite() || price <= 0.0) return
+        val sig = signals[symbol]
+        val now = System.currentTimeMillis()
+        synchronized(watchLock) {
+            for (w in watchingLimits) {
+                if (w.optString("symbol") != symbol) continue
+                val v = ai.evaluateWatchingLimit(w, price, sig, btcContext, now)
+                val isLong = w.optString("direction") == "LONG"
+                val curWall = if (sig != null) (if (isLong) sig.bidWallUsd else sig.askWallUsd) else w.optDouble("curWallUsd", 0.0)
+
+                w.put("verdict", v.verdict)
+                w.put("verdictReason", v.reason)
+                w.put("distPct", safe(v.distPct))
+                w.put("remainingSec", v.remainingSec)
+                w.put("curWallUsd", safe(curWall))
+
+                val prevNotified = w.optString("lastNotifiedVerdict", "")
+                if (v.verdict != "WAIT" && v.verdict != prevNotified) {
+                    w.put("lastNotifiedVerdict", v.verdict)
+                    val wCopy = JSONObject(w.toString())
+                    scope.launch { db.upsertWatchingLimit(wCopy); refreshDbCachesAsync(force = true) }
+                    val title = if (v.verdict == "ENTER_NOW") "🟢 ЗАХОДЬ ЗАРАЗ · $symbol" else "🔴 ВІДМІНА — ЗНІМАЙ ЛІМІТКУ · $symbol"
+                    addLog(if (v.verdict == "ENTER_NOW") "LIVE" else "WARN", "$title: ${v.reason}")
+                    if (settings.optBoolean("notificationsEnabled", true)) {
+                        sendSignalNotification(title, v.reason)
+                    }
+                    sendTelegramTradeIfEnabled(title, symbol, w.optString("direction"), v.reason, settings)
+                }
+            }
+        }
+    }
+
+    // ==================== LIVE SIGNAL EVALUATION (STRICT ANTI-FOMO) ====================
+
     private suspend fun evaluateSignalAction(sig: FlipSignal, settings: JSONObject) {
+        // NEVER fire alerts on dead coins!
+        if (sig.isDeadCoin) return
         val marketType = settings.optString("marketType", "FUTURES")
 
-        // STAGE 1: Early PREPARE warning (20-90s ahead so trader can open coin on PC!)
+        // Stage 1 PREPARE (only if enabled & high enough setup context)
         if (sig.signalStage == "PREPARE" && settings.optBoolean("prepareAlertEnabled", true)) {
             val now = System.currentTimeMillis()
             val lastPrep = lastPrepareAlertMs[sig.symbol] ?: 0L
-            if (now - lastPrep >= 90_000L) {
+            if (now - lastPrep >= 120_000L) {
                 lastPrepareAlertMs[sig.symbol] = now
-                val prepMsg = "ПІДГОТОВКА НА ПК: ${sig.symbol} (${sig.prepareSide}) за ${fmt(sig.distanceToSweepPct, 2)}% від рівня ${fmt(sig.sweepLevel)}"
+                val prepMsg = "ПІДГОТОВКА: ${sig.symbol} (${sig.prepareSide}) за ${fmt(sig.distanceToSweepPct, 2)}% від пулу ${fmt(sig.sweepLevel)}"
                 addLog("SIGNAL", prepMsg)
                 if (settings.optBoolean("notificationsEnabled", true)) {
                     sendSignalNotification("🟡 ПІДГОТОВКА: ${sig.symbol}", prepMsg)
@@ -312,13 +784,15 @@ class FlipMonitorService : Service() {
             return
         }
 
-        // STAGE 2: Confirmed ENTER signal — must pass Freshness/Chase-Drift Guard!
-        if (sig.signalStage != "ENTER") return
-        if (sig.freshnessStatus != "FRESH") {
-            addLog("WARN", "${sig.symbol} ${sig.direction} пропущено: ${sig.freshnessStatus} (дрейф ${fmt(sig.entryDriftPct, 2)}%, chase ${(sig.chaseRatio * 100).toInt()}%)")
-            return
+        // Stage 2 Confirmed ENTER signal — must be FRESH!
+        if (sig.signalStage != "ENTER" || sig.freshnessStatus != "FRESH") return
+
+        // Isolated Simulator (ONLY if explicitly turned ON in tab 3 — completely decoupled from real signals!)
+        if (settings.optBoolean("simModeEnabled", false)) {
+            openIsolatedSimTrade(sig)
         }
-        if (activePositions.any { it.optString("symbol") == sig.symbol }) return
+
+        if (openRealTrades.any { it.optString("symbol") == sig.symbol }) return
 
         val mode = settings.optString("mode", "ZERO_FEE_SAFE")
         val isLive = mode == "LIVE_API"
@@ -331,18 +805,11 @@ class FlipMonitorService : Service() {
 
         if (mode == "ZERO_FEE_SAFE") {
             shield.recordOrderPlaced(sig.symbol, "sig_${sig.timestampMs}", sig.direction)
-            val msg = "ФЛІП ${sig.direction} ${sig.symbol} [АКТУАЛЬНО] | AI ${sig.aiScore}% (${sig.grade}) | Вхід ${fmt(sig.entryPrice)} | TP ${fmt(sig.takeProfit2)}"
+            val msg = "ФЛІП ${sig.direction} ${sig.symbol} [АКТУАЛЬНО] | AI ${sig.aiScore}% (${sig.grade}) | Вхід ${fmt(sig.entryPrice)} | SL ${fmt(sig.stopLoss)} | TP2 ${fmt(sig.takeProfit2)}"
             addLog("LIVE", msg)
             if (settings.optBoolean("notificationsEnabled", true)) {
                 sendSignalNotification("🟢 ФЛІП ЗАРАЗ: ${sig.symbol} ${sig.direction}", msg)
             }
-            sendTelegramSignalIfEnabled(sig, mode, marketType, settings)
-            return
-        }
-
-        if (mode == "PAPER_AUTO") {
-            delay(decision.recommendedDelayMs)
-            openPaperPosition(sig, settings)
             sendTelegramSignalIfEnabled(sig, mode, marketType, settings)
             return
         }
@@ -354,10 +821,7 @@ class FlipMonitorService : Service() {
                 addLog("ERROR", "Live API увімкнено, але ключі MEXC не задано!")
                 return
             }
-            currentBotStage = "Анти-Бан затримка ${decision.recommendedDelayMs}мс перед Post-Only..."
             delay(decision.recommendedDelayMs)
-
-            // Re-check freshness after jitter delay!
             val liveAfterJitter = wsStream.liveTicks[sig.symbol]?.lastPrice ?: sig.livePrice
             val refreshed = ai.refreshSignalWithLiveTick(
                 sig, liveAfterJitter, System.currentTimeMillis(),
@@ -366,81 +830,32 @@ class FlipMonitorService : Service() {
                 settings.optLong("signalTtlSec", 45L)
             )
             if (refreshed.freshnessStatus != "FRESH") {
-                addLog("WARN", "${sig.symbol}: ціна втекла під час Jitter (${refreshed.freshnessStatus}) — ордер скасовано")
+                addLog("WARN", "${sig.symbol}: ціна втекла під час Jitter — ордер скасовано")
                 return
             }
-
             val plan = sig.positionPlan
             val lev = plan.recommendedLeverage.coerceIn(1, 20)
             val notional = plan.notionalUsdt.coerceAtLeast(5.0)
-
             val (ok, msg) = if (marketType == "SPOT") {
-                val qty = (plan.marginUsdt / sig.entryPrice).coerceAtLeast(0.0001)
-                api.placeSpotMakerOrder(key, sec, sig.symbol, sig.direction == "LONG", sig.entryPrice, qty)
+                api.placeSpotMakerOrder(key, sec, sig.symbol, sig.direction == "LONG", sig.entryPrice, (plan.marginUsdt / sig.entryPrice).coerceAtLeast(0.0001))
             } else {
-                api.placeFuturesPostOnlyOrder(
-                    apiKey = key,
-                    apiSecret = sec,
-                    symbol = sig.symbol,
-                    isLong = sig.direction == "LONG",
-                    rawPrice = sig.entryPrice,
-                    notionalUsdt = notional,
-                    leverage = lev,
-                    rawStopLoss = sig.stopLoss,
-                    rawTakeProfit = sig.takeProfit2
-                )
+                api.placeFuturesPostOnlyOrder(key, sec, sig.symbol, sig.direction == "LONG", sig.entryPrice, notional, lev, sig.stopLoss, sig.takeProfit2)
             }
             addLog(if (ok) "LIVE" else "ERROR", "${sig.symbol} ${sig.direction}: $msg")
             if (ok) {
-                openPaperPosition(sig, settings, isLiveTracked = true)
-                if (settings.optBoolean("notificationsEnabled", true)) {
-                    sendSignalNotification("MEXC Post-Only Відкрито: ${sig.symbol}", msg)
-                }
+                takeRealTradeFromSignal(sig.symbol, sig.entryPrice)
                 sendTelegramSignalIfEnabled(sig, "LIVE_API", marketType, settings)
             }
         }
     }
 
-    private fun sendTelegramPrepareIfEnabled(sig: FlipSignal, marketType: String, settings: JSONObject) {
-        if (!settings.optBoolean("tgSignalsEnabled", true) || !store.hasTelegramCredentials()) return
-        val token = store.getTelegramToken()
-        val chatId = store.getTelegramChatId()
-        scope.launch {
-            val (ok, res) = telegram.sendPrepareWarning(token, chatId, sig, marketType)
-            if (!ok) addLog("WARN", res)
-        }
-    }
+    // ==================== ISOLATED SIMULATOR (COMPLETELY SEPARATE FROM REAL TRADING) ====================
 
-    private fun sendTelegramSignalIfEnabled(sig: FlipSignal, mode: String, marketType: String, settings: JSONObject) {
-        if (!settings.optBoolean("tgSignalsEnabled", true) || !store.hasTelegramCredentials()) return
-        val token = store.getTelegramToken()
-        val chatId = store.getTelegramChatId()
-        scope.launch {
-            val (ok, res) = telegram.sendFlipSignal(token, chatId, sig, mode, marketType)
-            if (!ok) addLog("WARN", res)
-        }
-    }
-
-    private fun sendTelegramTradeIfEnabled(title: String, symbol: String, dir: String, details: String, settings: JSONObject) {
-        if (!settings.optBoolean("tgTradesEnabled", true) || !store.hasTelegramCredentials()) return
-        val token = store.getTelegramToken()
-        val chatId = store.getTelegramChatId()
-        scope.launch {
-            telegram.sendTradeEvent(token, chatId, title, symbol, dir, details)
-        }
-    }
-
-    fun openPaperPosition(
-        sig: FlipSignal,
-        settings: JSONObject,
-        isLiveTracked: Boolean = false,
-        instantFill: Boolean = false
-    ) {
-        synchronized(positionLock) {
-            if (activePositions.any { it.optString("symbol") == sig.symbol }) return
-            val plan = sig.positionPlan
-            val pos = JSONObject().apply {
-                put("id", "pos_${System.currentTimeMillis()}")
+    private fun openIsolatedSimTrade(sig: FlipSignal) {
+        synchronized(simLock) {
+            if (openSimTrades.any { it.optString("symbol") == sig.symbol }) return
+            val sim = JSONObject().apply {
+                put("id", "sim_${System.currentTimeMillis()}")
                 put("symbol", sig.symbol)
                 put("direction", sig.direction)
                 put("entryPrice", safe(sig.entryPrice))
@@ -448,167 +863,93 @@ class FlipMonitorService : Service() {
                 put("initialSl", safe(sig.stopLoss))
                 put("tp1", safe(sig.takeProfit1))
                 put("tp2", safe(sig.takeProfit2))
-                put("beMoved", false)
-                put("filled", isLiveTracked || instantFill)
-                put("riskUsdt", safe(plan.marginUsdt.takeIf { it > 0.0 } ?: settings.optDouble("riskUsdt", 25.0)))
-                put("leverage", plan.recommendedLeverage.coerceIn(1, 50))
+                put("leverage", sig.positionPlan.recommendedLeverage)
                 put("aiScore", sig.aiScore)
-                put("grade", sig.grade)
-                put("isLive", isLiveTracked)
-                put("features", JSONArray(sig.features.map { safe(it) }))
-                put("openedAt", System.currentTimeMillis())
-                put("currentPrice", safe(sig.livePrice.takeIf { it > 0.0 } ?: sig.entryPrice))
+                put("filled", false)
+                put("beMoved", false)
+                put("currentPrice", safe(sig.livePrice))
                 put("pnlPct", 0.0)
+                put("rMultiple", 0.0)
+                put("status", "OPEN")
+                put("openedAt", System.currentTimeMillis())
+                put("closedAt", 0L)
             }
-            activePositions.add(pos)
-            shield.recordOrderPlaced(sig.symbol, pos.optString("id"), sig.direction)
-            val tag = if (isLiveTracked) "LIVE" else if (instantFill) "PAPER" else "LIMIT"
-            val verb = if (pos.optBoolean("filled")) "Відкрито" else "Виставлено Maker-ліміт"
-            addLog(
-                if (isLiveTracked) "LIVE" else "PAPER",
-                "[$tag] $verb ${sig.direction} ${sig.symbol} (${plan.recommendedLeverage}x) @ ${fmt(sig.entryPrice)} | SL ${fmt(sig.stopLoss)} | TP ${fmt(sig.takeProfit2)}"
-            )
+            openSimTrades.add(0, sim)
+            db.upsertSimTrade(sim)
         }
     }
 
-    private fun checkOpenPositions(symbol: String, price: Double, settings: JSONObject) {
+    private fun checkIsolatedSimPositions(symbol: String, price: Double) {
         if (!price.isFinite() || price <= 0.0) return
-        val toClose = mutableListOf<Pair<JSONObject, String>>()
-        val nowMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        synchronized(simLock) {
+            val iter = openSimTrades.toList()
+            for (s in iter) {
+                if (s.optString("symbol") != symbol) continue
+                val isLong = s.optString("direction") == "LONG"
+                val entry = s.optDouble("entryPrice", price)
+                s.put("currentPrice", safe(price))
 
-        synchronized(positionLock) {
-            val toCancel = mutableListOf<JSONObject>()
-            for (pos in activePositions) {
-                if (pos.optString("symbol") != symbol) continue
-                val isLong = pos.optString("direction") == "LONG"
-                val entry = pos.optDouble("entryPrice")
-                pos.put("currentPrice", safe(price))
-
-                // Realistic Paper Maker Limit fill check (avoids fake instant fills if price ran away!)
-                if (!pos.optBoolean("filled", true)) {
+                if (!s.optBoolean("filled", false)) {
                     val touched = (isLong && price <= entry) || (!isLong && price >= entry)
-                    val driftAwayPct = if (isLong) ((price - entry) / entry) * 100.0 else ((entry - price) / entry) * 100.0
-                    val ageSec = (nowMs - pos.optLong("openedAt", nowMs)) / 1000L
+                    val ageSec = (now - s.optLong("openedAt", now)) / 1000L
                     if (touched) {
-                        pos.put("filled", true)
-                        addLog("PAPER", "Maker-ліміт $symbol виконано @ ${fmt(entry)}")
-                    } else if (driftAwayPct > 0.35 || ageSec > 180L) {
-                        toCancel.add(pos)
+                        s.put("filled", true)
+                        db.upsertSimTrade(s)
+                    } else if (ageSec > 180L) {
+                        openSimTrades.remove(s)
+                        s.put("status", "CANCELLED")
+                        db.upsertSimTrade(s)
                     }
                     continue
                 }
 
-                val tp1 = pos.optDouble("tp1")
-                val tp2 = pos.optDouble("tp2")
-                val lev = pos.optInt("leverage", 5)
-
-                val rawPct = if (isLong) ((price - entry) / entry) * 100.0 else ((entry - price) / entry) * 100.0
-                pos.put("pnlPct", safe(rawPct * lev))
-
-                if (!pos.optBoolean("beMoved", false)) {
-                    val hitTp1 = (isLong && price >= tp1) || (!isLong && price <= tp1)
-                    if (hitTp1) {
-                        val bePrice = if (isLong) entry * 1.0003 else entry * 0.9997
-                        pos.put("stopLoss", safe(bePrice))
-                        pos.put("beMoved", true)
-                        val beMsg = "$symbol досяг TP1 — стоп переведено в безубиток (${fmt(bePrice)})"
-                        addLog("SIGNAL", beMsg)
-                        sendTelegramTradeIfEnabled("TP1 → Безубиток (BE)", symbol, pos.optString("direction"), beMsg, settings)
-                    }
+                val tp1 = s.optDouble("tp1")
+                val tp2 = s.optDouble("tp2")
+                if (!s.optBoolean("beMoved", false) && ((isLong && price >= tp1) || (!isLong && price <= tp1))) {
+                    s.put("stopLoss", safe(if (isLong) entry * 1.0003 else entry * 0.9997))
+                    s.put("beMoved", true)
                 }
-
-                val curSl = pos.optDouble("stopLoss")
-                if (isLong && price <= curSl) toClose.add(pos to if (pos.optBoolean("beMoved")) "BE" else "SL")
-                else if (isLong && price >= tp2) toClose.add(pos to "TP2")
-                else if (!isLong && price >= curSl) toClose.add(pos to if (pos.optBoolean("beMoved")) "BE" else "SL")
-                else if (!isLong && price <= tp2) toClose.add(pos to "TP2")
-            }
-
-            for (cPos in toCancel) {
-                if (activePositions.remove(cPos)) {
-                    addLog("WARN", "Maker-ліміт ${cPos.optString("symbol")} скасовано (ціна пішла без заповнення)")
+                val sl = s.optDouble("stopLoss")
+                val closeReason = when {
+                    isLong && price <= sl -> if (s.optBoolean("beMoved")) "BE" else "SL"
+                    isLong && price >= tp2 -> "TP2"
+                    !isLong && price >= sl -> if (s.optBoolean("beMoved")) "BE" else "SL"
+                    !isLong && price <= tp2 -> "TP2"
+                    else -> null
                 }
-            }
-        }
+                val initSl = s.optDouble("initialSl", sl)
+                val slDist = abs(entry - initSl).coerceAtLeast(entry * 0.001)
+                val rawMove = if (isLong) price - entry else entry - price
+                val rMult = rawMove / slDist
+                val pnlPct = (rawMove / entry) * 100.0 * s.optInt("leverage", 5)
+                s.put("pnlPct", safe(pnlPct))
+                s.put("rMultiple", safe(rMult))
 
-        for ((pos, reason) in toClose) {
-            closePosition(pos, price, reason, settings)
-        }
-    }
-
-    fun closePositionManually(posId: String): Boolean {
-        val pos = synchronized(positionLock) {
-            activePositions.firstOrNull { it.optString("id") == posId }
-        } ?: return false
-        if (!pos.optBoolean("filled", true)) {
-            synchronized(positionLock) {
-                if (activePositions.remove(pos)) {
-                    addLog("PAPER", "Скасовано очікуючий ліміт ${pos.optString("symbol")}")
-                    return true
+                if (closeReason != null) {
+                    openSimTrades.remove(s)
+                    s.put("status", "CLOSED")
+                    s.put("exitPrice", safe(price))
+                    s.put("closeReason", closeReason)
+                    s.put("closedAt", now)
+                    db.upsertSimTrade(s)
+                    closedSimTrades.add(0, s)
+                    if (closedSimTrades.size > 50) closedSimTrades.removeAt(closedSimTrades.size - 1)
                 }
             }
-            return false
         }
-        val sym = pos.optString("symbol")
-        val price = wsStream.liveTicks[sym]?.lastPrice ?: snapshots[sym]?.lastPrice ?: pos.optDouble("currentPrice")
-        closePosition(pos, price, "MANUAL", store.loadSettings())
-        return true
     }
 
-    private fun closePosition(pos: JSONObject, exitPrice: Double, reason: String, settings: JSONObject) {
-        // FIX #3 (v1.6): Atomic remove prevents WebSocket + REST + Manual double-close / double-PnL!
-        val removed = synchronized(positionLock) { activePositions.remove(pos) }
-        if (!removed) return
-        val isLong = pos.optString("direction") == "LONG"
-        val entry = pos.optDouble("entryPrice")
-        val initSl = pos.optDouble("initialSl", pos.optDouble("stopLoss"))
-        val slDist = abs(entry - initSl).coerceAtLeast(entry * 0.001)
-        val rawMove = if (isLong) exitPrice - entry else entry - exitPrice
-        val rMult = rawMove / slDist
-        val lev = pos.optInt("leverage", 5)
-        val pnlPct = (rawMove / entry) * 100.0 * lev
-        val isWin = rawMove > 0
-
-        val fArr = pos.optJSONArray("features")
-        if (fArr != null) {
-            val feats = DoubleArray(fArr.length()) { fArr.optDouble(it, 0.5) }
-            ai.learnFromOutcome(feats, isWin, rMult)
+    fun clearSimulatorHistory() {
+        synchronized(simLock) {
+            openSimTrades.clear()
+            closedSimTrades.clear()
+            db.clearSimTrades()
         }
-
-        val riskUsdt = pos.optDouble("riskUsdt", 25.0)
-        val balanceUsdt = settings.optDouble("accountBalanceUsdt", 500.0).coerceAtLeast(10.0)
-        val pnlUsdt = riskUsdt * (pnlPct / 100.0)
-        val accountDeltaPct = (pnlUsdt / balanceUsdt) * 100.0
-        shield.recordDailyPnlDelta(accountDeltaPct, settings.optDouble("dailyKillSwitchPct", 3.0))
-
-        val closed = JSONObject(pos.toString()).apply {
-            put("exitPrice", safe(exitPrice))
-            put("closeReason", reason)
-            put("pnlPct", safe(pnlPct))
-            put("rMultiple", safe(rMult))
-            put("closedAt", System.currentTimeMillis())
-        }
-        closedTrades.add(0, closed)
-        if (closedTrades.size > 100) closedTrades.removeAt(closedTrades.size - 1)
-        saveTrades()
-
-        val summary = "Закрито ${pos.optString("symbol")} ($reason): ${fmt(pnlPct, 2)}% (${fmt(rMult, 2)}R) · ШІ оновив ваги"
-        addLog(if (isWin) "WIN" else "LOSS", summary)
-        sendTelegramTradeIfEnabled(
-            if (isWin) "✅ Фліп закрито в плюс" else "❌ Фліп закрито",
-            pos.optString("symbol"),
-            pos.optString("direction"),
-            summary,
-            settings
-        )
+        addLog("SYSTEM", "Історію окремого симулятора очищено")
     }
 
-    fun forceManualPaperEntry(symbol: String): Boolean {
-        val sig = signals[symbol] ?: return false
-        if (sig.direction == "NEUTRAL") return false
-        openPaperPosition(sig, store.loadSettings(), isLiveTracked = false, instantFill = true)
-        return true
-    }
+    // ==================== UI STATE SERIALIZATION ====================
 
     fun getUiStateJson(): String {
         val settings = store.loadSettings()
@@ -619,6 +960,10 @@ class FlipMonitorService : Service() {
         val maxDrift = settings.optDouble("maxEntryDriftPct", 0.25)
         val maxChase = settings.optDouble("maxChaseRatio", 0.42)
         val ttlSec = settings.optLong("signalTtlSec", 45L)
+        val depUsdt = settings.optDouble("accountBalanceUsdt", 500.0)
+        val riskPct = settings.optDouble("riskPerTradePct", 2.0)
+        val maxSafeLev = settings.optInt("maxSafeLeverage", 20)
+        val maxMarginPct = settings.optDouble("maxMarginSharePct", 25.0)
 
         val candlesJson = JSONArray()
         if (activeSnap != null) {
@@ -630,31 +975,49 @@ class FlipMonitorService : Service() {
                 val highP = if (isLast && liveTick != null) maxOf(c.high, liveTick.lastPrice) else c.high
                 val lowP = if (isLast && liveTick != null) minOf(c.low, liveTick.lastPrice) else c.low
                 candlesJson.put(JSONObject().apply {
-                    put("t", c.time)
-                    put("o", safe(c.open))
-                    put("h", safe(highP))
-                    put("l", safe(lowP))
-                    put("c", safe(closeP))
-                    put("v", safe(c.volume))
+                    put("t", c.time); put("o", safe(c.open)); put("h", safe(highP))
+                    put("l", safe(lowP)); put("c", safe(closeP)); put("v", safe(c.volume))
                 })
             }
         }
 
-        // Refresh freshness ages before serializing radar so PC & phone always see exact live validity
-        val stageRank = mapOf("ENTER" to 3, "PREPARE" to 2, "SCAN" to 1)
-        val depUsdt = settings.optDouble("accountBalanceUsdt", 500.0)
-        val riskPct = settings.optDouble("riskPerTradePct", 2.0)
-        val maxSafeLev = settings.optInt("maxSafeLeverage", 20)
-        val maxMarginPct = settings.optDouble("maxMarginSharePct", 25.0)
+        // Refresh watching limits live countdown
+        val watchArr = JSONArray()
+        synchronized(watchLock) {
+            for (w in watchingLimits) {
+                val sym = w.optString("symbol")
+                val lp = wsStream.liveTicks[sym]?.lastPrice ?: snapshots[sym]?.lastPrice ?: w.optDouble("limitPrice")
+                val v = ai.evaluateWatchingLimit(w, lp, signals[sym], btcContext, nowMs)
+                w.put("verdict", v.verdict)
+                w.put("verdictReason", v.reason)
+                w.put("distPct", safe(v.distPct))
+                w.put("remainingSec", v.remainingSec)
+                w.put("livePrice", safe(lp))
+                watchArr.put(w)
+            }
+        }
 
+        val realOpenArr = JSONArray()
+        synchronized(realLock) { for (t in openRealTrades) realOpenArr.put(t) }
+        val realClosedArr = JSONArray()
+        for (t in closedRealTrades.take(40)) realClosedArr.put(t)
+
+        val simOpenArr = JSONArray()
+        synchronized(simLock) { for (s in openSimTrades) simOpenArr.put(s) }
+        val simClosedArr = JSONArray()
+        for (s in closedSimTrades.take(30)) simClosedArr.put(s)
+
+        val stageRank = mapOf("ENTER" to 3, "PREPARE" to 2, "SCAN" to 1)
         val sortedRadar = signals.values.map { sig ->
             val lp = wsStream.liveTicks[sig.symbol]?.lastPrice ?: sig.livePrice
             val refreshed = ai.refreshSignalWithLiveTick(sig, lp, nowMs, maxDrift, maxChase, ttlSec)
             val isL = if (refreshed.direction != "NEUTRAL") refreshed.direction == "LONG" else refreshed.prepareSide == "LONG"
-            val freshPlan = ai.computePositionPlan(depUsdt, riskPct, refreshed.entryPrice, refreshed.stopLoss, refreshed.takeProfit1, refreshed.takeProfit2, isL, maxSafeLev, maxMarginPct, refreshed.makerFeePct, refreshed.takerFeePct)
-            refreshed.copy(positionPlan = freshPlan)
+            val defMode = settings.optBoolean("defensiveRiskEnabled", true) && ai.isDefensiveMode(computeRolling7dPnlPct(settings))
+            val fp = ai.computePositionPlan(depUsdt, riskPct, refreshed.entryPrice, refreshed.stopLoss, refreshed.takeProfit1, refreshed.takeProfit2, isL, maxSafeLev, maxMarginPct, refreshed.makerFeePct, refreshed.takerFeePct, defMode)
+            refreshed.copy(positionPlan = fp)
         }.sortedWith(
-            compareByDescending<FlipSignal> { if (it.freshnessStatus == "FRESH") 4 else (stageRank[it.signalStage] ?: 0) }
+            compareBy<FlipSignal> { if (it.isDeadCoin) 1 else 0 }
+                .thenByDescending { if (it.freshnessStatus == "FRESH") 4 else (stageRank[it.signalStage] ?: 0) }
                 .thenByDescending { it.aiScore }
         )
 
@@ -664,19 +1027,14 @@ class FlipMonitorService : Service() {
         val logsArr = JSONArray()
         for (l in liveLogs.take(40)) logsArr.put(l)
 
-        val posArr = JSONArray()
-        for (p in activePositions) posArr.put(p)
-
-        val histArr = JSONArray()
-        for (t in closedTrades.take(30)) histArr.put(t)
-
         val ghOwner = settings.optString("githubOwner", BuildConfig.GITHUB_OWNER)
         val ghRepo = settings.optString("githubRepo", BuildConfig.DEFAULT_GITHUB_REPO)
         val activeLivePrice = wsStream.liveTicks[activeSym]?.lastPrice ?: activeSnap?.lastPrice ?: 0.0
         val freshActiveSig = activeSig?.let {
             val r = ai.refreshSignalWithLiveTick(it, activeLivePrice, nowMs, maxDrift, maxChase, ttlSec)
             val isL = if (r.direction != "NEUTRAL") r.direction == "LONG" else r.prepareSide == "LONG"
-            val fp = ai.computePositionPlan(depUsdt, riskPct, r.entryPrice, r.stopLoss, r.takeProfit1, r.takeProfit2, isL, maxSafeLev, maxMarginPct, r.makerFeePct, r.takerFeePct)
+            val defModeAct = settings.optBoolean("defensiveRiskEnabled", true) && ai.isDefensiveMode(computeRolling7dPnlPct(settings))
+            val fp = ai.computePositionPlan(depUsdt, riskPct, r.entryPrice, r.stopLoss, r.takeProfit1, r.takeProfit2, isL, maxSafeLev, maxMarginPct, r.makerFeePct, r.takerFeePct, defModeAct)
             r.copy(positionPlan = fp)
         }
 
@@ -696,6 +1054,9 @@ class FlipMonitorService : Service() {
             put("updater", updater.getStatusJson(ghOwner, ghRepo, store.hasGithubToken()))
             put("shield", shield.toJson(settings))
             put("aiMemory", ai.exportMemoryJson())
+            refreshDbCachesAsync(force = false)
+            put("dbStats", cachedDbStats)
+            put("realStats", cachedRealStats)
             put("activeSymbol", activeSym)
             put("candles", candlesJson)
             put("oiHistory", JSONArray(ai.getOiHistory(activeSym).map { safe(it) }))
@@ -708,31 +1069,36 @@ class FlipMonitorService : Service() {
                     put("fundingRate", safe(activeSnap.fundingRate))
                     put("futuresSpotRatio", safe(activeSnap.futuresSpotRatio))
                     put("spotAvailable", activeSnap.spotAvailable)
-                    put("takerBuyVol", safe(activeSnap.takerBuyVol))
-                    put("takerSellVol", safe(activeSnap.takerSellVol))
-                    put("bidWallUsd", safe(activeSnap.bidWallUsd))
-                    put("askWallUsd", safe(activeSnap.askWallUsd))
+                    put("spreadPct", safe(activeSnap.spreadPct))
+                    put("dealsPerMin", safe(activeSnap.dealsPerMin))
+                    put("maxBidWallUsd", safe(activeSnap.maxBidWallUsd))
+                    put("maxBidWallPrice", safe(activeSnap.maxBidWallPrice))
+                    put("maxAskWallUsd", safe(activeSnap.maxAskWallUsd))
+                    put("maxAskWallPrice", safe(activeSnap.maxAskWallPrice))
                     put("obImbalance", safe(activeSnap.orderbookImbalance))
                     put("fetchedAtMs", activeSnap.fetchedAtMs)
                 })
             }
-            put("zeroFeeCount", sortedRadar.count { it.isZeroFee })
-            put("paidFeeCount", sortedRadar.count { !it.isZeroFee })
+            put("realOpenTrades", realOpenArr)
+            put("realClosedTrades", realClosedArr)
+            put("watchingLimits", watchArr)
+            put("simOpenTrades", simOpenArr)
+            put("simClosedTrades", simClosedArr)
+            put("deadCoinsCount", sortedRadar.count { it.isDeadCoin })
             put("radar", radarArr)
             put("logs", logsArr)
-            put("activePositions", posArr)
-            put("closedTrades", histArr)
         }.toString()
     }
+
+    // ==================== HELPERS & BRIDGES ====================
 
     fun updateSettings(rawJson: String): Boolean {
         return try {
             val prev = store.loadSettings()
             val obj = JSONObject(rawJson)
-            if (obj.optString("githubOwner", "").isBlank()) {
-                obj.put("githubOwner", BuildConfig.GITHUB_OWNER)
-            }
+            if (obj.optString("githubOwner", "").isBlank()) obj.put("githubOwner", BuildConfig.GITHUB_OWNER)
             store.saveSettings(obj)
+            cachedSettings = obj
             syncWsWatchlist(obj)
 
             val wantBridge = obj.optBoolean("pcBridgeEnabled", true)
@@ -746,107 +1112,100 @@ class FlipMonitorService : Service() {
             } else if (prev.optString("activeSymbol") != obj.optString("activeSymbol")) {
                 forceActiveRefresh = true
             }
-            addLog("SYSTEM", "Оновлено: режим=${obj.optString("mode")}, пара=${obj.optString("activeSymbol")} (${obj.optString("timeframe")})")
+            addLog("SYSTEM", "Оновлено: пара=${obj.optString("activeSymbol")} (${obj.optString("timeframe")}), симулятор=${obj.optBoolean("simModeEnabled", false)}")
             true
         } catch (_: Exception) {
             false
         }
     }
 
+    private fun sendTelegramPrepareIfEnabled(sig: FlipSignal, marketType: String, settings: JSONObject) {
+        if (!settings.optBoolean("tgSignalsEnabled", true) || !store.hasTelegramCredentials()) return
+        scope.launch { telegram.sendPrepareWarning(store.getTelegramToken(), store.getTelegramChatId(), sig, marketType) }
+    }
+
+    private fun sendTelegramSignalIfEnabled(sig: FlipSignal, mode: String, marketType: String, settings: JSONObject) {
+        if (!settings.optBoolean("tgSignalsEnabled", true) || !store.hasTelegramCredentials()) return
+        scope.launch { telegram.sendFlipSignal(store.getTelegramToken(), store.getTelegramChatId(), sig, mode, marketType) }
+    }
+
+    private fun sendTelegramTradeIfEnabled(title: String, symbol: String, dir: String, details: String, settings: JSONObject) {
+        if (!settings.optBoolean("tgTradesEnabled", true) || !store.hasTelegramCredentials()) return
+        scope.launch { telegram.sendTradeEvent(store.getTelegramToken(), store.getTelegramChatId(), title, symbol, dir, details) }
+    }
+
     fun saveApiCredentials(key: String, secret: String) {
         store.saveApiCredentials(key, secret)
-        addLog("SYSTEM", "Ключі MEXC зашифровано через Android KeyStore (AES-256-GCM)")
+        addLog("SYSTEM", "Ключі MEXC зашифровано (AES-256-GCM)")
     }
 
     fun clearApiCredentials() {
         store.clearApiCredentials()
-        addLog("SYSTEM", "Ключі MEXC видалено з пристрою")
+        addLog("SYSTEM", "Ключі MEXC видалено")
     }
 
     fun testApiCredentials(key: String, secret: String, marketType: String): Pair<Boolean, String> {
-        val useKey = key.ifBlank { store.getApiKey() }
-        val useSec = secret.ifBlank { store.getApiSecret() }
-        val res = api.testApiConnection(useKey, useSec, marketType)
+        val res = api.testApiConnection(key.ifBlank { store.getApiKey() }, secret.ifBlank { store.getApiSecret() }, marketType)
         addLog(if (res.first) "SYSTEM" else "WARN", res.second)
         return res
     }
 
     fun saveTelegramCredentials(token: String, chatId: String) {
         store.saveTelegramCredentials(token, chatId)
-        addLog("SYSTEM", "Telegram-бот підключено та зашифровано (AES-256-GCM)")
+        addLog("SYSTEM", "Telegram-бот збережено (AES-256-GCM)")
     }
 
     fun clearTelegramCredentials() {
         store.clearTelegramCredentials()
-        addLog("SYSTEM", "Дані Telegram-бота видалено")
+        addLog("SYSTEM", "Дані Telegram видалено")
     }
 
     fun testTelegram(token: String, chatId: String): Pair<Boolean, String> {
-        val t = token.ifBlank { store.getTelegramToken() }
-        val c = chatId.ifBlank { store.getTelegramChatId() }
         val res = telegram.sendHtmlMessage(
-            t, c,
-            "✅ <b>FlipPulse AI v${BuildConfig.VERSION_NAME}</b> підключено до Telegram!\nУвімкнено 2-етапні сигнали (🟡 ПІДГОТОВКА → 🟢 ФЛІП ЗАРАЗ) з кнопками 1-клік входу на ПК."
+            token.ifBlank { store.getTelegramToken() },
+            chatId.ifBlank { store.getTelegramChatId() },
+            "✅ <b>FlipPulse AI v${BuildConfig.VERSION_NAME}</b> підключено!\nРеальні угоди, контроль ліміток (ЧЕКАТИ / ЗАХОДИТИ / ВІДМІНА) та анти-фомо активні."
         )
         addLog(if (res.first) "SYSTEM" else "WARN", res.second)
         return res
     }
 
     fun sendTelegramReportNow(): Pair<Boolean, String> {
-        val settings = store.loadSettings()
-        val top = signals.values.sortedByDescending { it.aiScore }
+        val st = store.loadSettings()
+        val top = signals.values.filter { !it.isDeadCoin }.sortedByDescending { it.aiScore }
         val res = telegram.sendStatusReport(
-            botToken = store.getTelegramToken(),
-            chatId = store.getTelegramChatId(),
-            mode = settings.optString("mode", "ZERO_FEE_SAFE"),
-            btcBias = btcContext.bias,
-            aiMemory = ai.exportMemoryJson(),
-            activePositionsCount = activePositions.size,
-            dailyPnlPct = shield.dailyPnlPct,
-            topRadar = top
+            store.getTelegramToken(), store.getTelegramChatId(),
+            st.optString("mode", "ZERO_FEE_SAFE"), btcContext.bias,
+            ai.exportMemoryJson(), openRealTrades.size, shield.dailyPnlPct, top
         )
         addLog(if (res.first) "SYSTEM" else "WARN", res.second)
         return res
     }
 
-    fun saveGithubToken(token: String) {
-        store.saveGithubToken(token)
-        addLog("SYSTEM", "GitHub Token (для приватного репо) зашифровано")
-    }
-
-    fun clearGithubToken() {
-        store.clearGithubToken()
-        addLog("SYSTEM", "GitHub Token видалено")
-    }
+    fun saveGithubToken(token: String) { store.saveGithubToken(token); addLog("SYSTEM", "GitHub Token збережено") }
+    fun clearGithubToken() { store.clearGithubToken(); addLog("SYSTEM", "GitHub Token видалено") }
 
     fun checkForAppUpdate(): JSONObject {
         val st = store.loadSettings()
-        val owner = st.optString("githubOwner", BuildConfig.GITHUB_OWNER)
-        val repo = st.optString("githubRepo", BuildConfig.DEFAULT_GITHUB_REPO)
-        val info = updater.checkLatestRelease(owner, repo, store.getGithubToken())
+        val info = updater.checkLatestRelease(
+            st.optString("githubOwner", BuildConfig.GITHUB_OWNER),
+            st.optString("githubRepo", BuildConfig.DEFAULT_GITHUB_REPO),
+            store.getGithubToken()
+        )
         addLog(if (info.ok) "SYSTEM" else "WARN", "OTA: ${info.message}")
         return info.toJson()
     }
 
     fun downloadAndInstallAppUpdate(forceReinstall: Boolean = false) {
         val st = store.loadSettings()
-        val owner = st.optString("githubOwner", BuildConfig.GITHUB_OWNER)
-        val repo = st.optString("githubRepo", BuildConfig.DEFAULT_GITHUB_REPO)
         scope.launch {
-            val (ok, msg) = updater.downloadAndInstall(owner, repo, store.getGithubToken(), forceReinstall)
+            val (ok, msg) = updater.downloadAndInstallAsync(
+                st.optString("githubOwner", BuildConfig.GITHUB_OWNER),
+                st.optString("githubRepo", BuildConfig.DEFAULT_GITHUB_REPO),
+                store.getGithubToken(), forceReinstall
+            )
             addLog(if (ok) "LIVE" else "WARN", "OTA: $msg")
         }
-    }
-
-    fun resetKillSwitch() {
-        shield.resetKillSwitch()
-        addLog("SHIELD", "Денний Kill-Switch скинуто вручну")
-    }
-
-    fun importAiMemory(raw: String): Boolean {
-        val ok = ai.importMemoryJson(raw)
-        if (ok) addLog("SYSTEM", "Пам'ять ШІ успішно імпортовано")
-        return ok
     }
 
     fun autoLoadZeroFeeWatchlist(): Pair<Boolean, String> {
@@ -855,6 +1214,7 @@ class FlipMonitorService : Service() {
         val st = store.loadSettings()
         st.put("watchlist", syms.joinToString(","))
         store.saveSettings(st)
+        cachedSettings = st
         syncWsWatchlist(st)
         addLog("SYSTEM", msg)
         return true to msg
@@ -864,21 +1224,14 @@ class FlipMonitorService : Service() {
         if (!floatingHud.canDraw()) return false
         val st = store.loadSettings()
         val sym = symbol.ifBlank { st.optString("activeSymbol", "BTC_USDT") }
-        val baseSig = signals[sym] ?: signals.values.maxByOrNull { it.aiScore }
+        val baseSig = signals[sym] ?: signals.values.firstOrNull { !it.isDeadCoin }
         val freshSig = baseSig?.let { s ->
             val isL = if (s.direction != "NEUTRAL") s.direction == "LONG" else s.prepareSide == "LONG"
             val plan = ai.computePositionPlan(
-                depositUsdt = st.optDouble("accountBalanceUsdt", 500.0),
-                riskPerTradePct = st.optDouble("riskPerTradePct", 2.0),
-                entryPrice = s.entryPrice,
-                stopLoss = s.stopLoss,
-                tp1 = s.takeProfit1,
-                tp2 = s.takeProfit2,
-                isLong = isL,
-                maxUserLeverage = st.optInt("maxSafeLeverage", 20),
-                maxMarginSharePct = st.optDouble("maxMarginSharePct", 25.0),
-                makerFeePct = s.makerFeePct,
-                takerFeePct = s.takerFeePct
+                st.optDouble("accountBalanceUsdt", 500.0), st.optDouble("riskPerTradePct", 2.0),
+                s.entryPrice, s.stopLoss, s.takeProfit1, s.takeProfit2, isL,
+                st.optInt("maxSafeLeverage", 20), st.optDouble("maxMarginSharePct", 25.0),
+                s.makerFeePct, s.takerFeePct
             )
             s.copy(positionPlan = plan)
         }
@@ -886,17 +1239,32 @@ class FlipMonitorService : Service() {
         return true
     }
 
-    fun hideFloatingHud() {
-        floatingHud.hide()
-    }
-
+    fun hideFloatingHud() { floatingHud.hide() }
     fun canShowOverlay(): Boolean = floatingHud.canDraw()
-
     fun isOverlayShowing(): Boolean = floatingHud.isShowing
+
+    fun resetKillSwitch() { shield.resetKillSwitch(); addLog("SHIELD", "Kill-Switch скинуто вручну") }
+    fun importAiMemory(raw: String): Boolean {
+        val ok = ai.importMemoryJson(raw)
+        if (ok) addLog("SYSTEM", "Пам'ять ШІ (14 індикаторів) імпортовано")
+        return ok
+    }
+    private fun refreshDbCachesAsync(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastDbCacheRefreshMs) < 15_000L) return
+        lastDbCacheRefreshMs = now
+        scope.launch {
+            try {
+                cachedDbStats = db.getStatsJson()
+                cachedRealStats = db.getRealStatsSummary()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun toggleScanning(): Boolean {
         isScanning = !isScanning
-        addLog("SYSTEM", if (isScanning) "Сканер запущено" else "Сканер поставлено на паузу")
+        addLog("SYSTEM", if (isScanning) "Сканер запущено" else "Сканер на паузі")
         return isScanning
     }
 
@@ -911,48 +1279,60 @@ class FlipMonitorService : Service() {
         if (liveLogs.size > 80) liveLogs.removeAt(liveLogs.size - 1)
     }
 
-    private fun loadSavedTrades() {
+    private fun createNotificationChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_FG, "FlipPulse Фоновий моніторинг", NotificationManager.IMPORTANCE_LOW))
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_SIGNALS, "FlipPulse Реальні Сигнали та Супровід", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
+        }
+    }
+
+    private fun computeRolling7dPnlPct(settings: JSONObject): Double {
+        val dep = settings.optDouble("accountBalanceUsdt", 500.0).coerceAtLeast(10.0)
+        val pnl7d = cachedRealStats.optDouble("pnl7dUsd", 0.0)
+        return (pnl7d / dep) * 100.0
+    }
+
+    private fun registerNetworkRecoveryCallback() {
         try {
-            val arr = JSONArray(store.loadTradesJson())
-            for (i in 0 until arr.length()) {
-                closedTrades.add(arr.getJSONObject(i))
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    wsStream.forceImmediateReconnect()
+                    forceActiveRefresh = true
+                }
             }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
         } catch (_: Exception) {
         }
     }
 
-    private fun saveTrades() {
-        val arr = JSONArray()
-        for (t in closedTrades.take(100)) arr.put(t)
-        store.saveTradesJson(arr.toString())
+    private fun unregisterNetworkRecoveryCallback() {
+        try {
+            val cb = networkCallback ?: return
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+            networkCallback = null
+        } catch (_: Exception) {
+        }
     }
 
-    private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    private fun maybeUpdateForegroundNotification() {
+        val now = System.currentTimeMillis()
+        if (now - lastFgNotifUpdateMs < 60_000L) return
+        lastFgNotifUpdateMs = now
+        try {
+            val wsState = if (wsStream.isConnected) "WS LIVE" else "REST"
+            val text = "$wsState · Реал. угод: ${openRealTrades.size} · Ліміток: ${watchingLimits.size} · BTC: ${btcContext.bias}"
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val fgChannel = NotificationChannel(
-                CHANNEL_FG,
-                "FlipPulse AI Фоновий моніторинг",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val sigChannel = NotificationChannel(
-                CHANNEL_SIGNALS,
-                "FlipPulse Сигнали Фліпу",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                enableVibration(true)
-            }
-            nm.createNotificationChannel(fgChannel)
-            nm.createNotificationChannel(sigChannel)
+            nm.notify(NOTIF_FOREGROUND_ID, buildForegroundNotification(text))
+        } catch (_: Exception) {
         }
     }
 
     private fun buildForegroundNotification(text: String): Notification {
-        val intent = Intent(this, MainActivity::class.java)
-        val pi = PendingIntent.getActivity(
-            this, 0, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, CHANNEL_FG)
             .setContentTitle("FlipPulse AI v${BuildConfig.VERSION_NAME} активний")
             .setContentText(text)
@@ -963,11 +1343,7 @@ class FlipMonitorService : Service() {
     }
 
     private fun sendSignalNotification(title: String, body: String) {
-        val intent = Intent(this, MainActivity::class.java)
-        val pi = PendingIntent.getActivity(
-            this, 1, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val pi = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notif = NotificationCompat.Builder(this, CHANNEL_SIGNALS)
             .setContentTitle(title)
             .setContentText(body)

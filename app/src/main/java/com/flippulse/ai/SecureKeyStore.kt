@@ -148,6 +148,18 @@ class SecureKeyStore(context: Context) {
 
     fun loadTradesJson(): String = prefs.getString("trades_history_json", "[]") ?: "[]"
 
+    fun saveDailyShieldState(dayKey: String, pnlPct: Double, killTriggered: Boolean) {
+        prefs.edit()
+            .putString("shield_day_key", dayKey)
+            .putString("shield_daily_pnl", if (pnlPct.isFinite()) pnlPct.toString() else "0.0")
+            .putBoolean("shield_kill_triggered", killTriggered)
+            .apply()
+    }
+
+    fun loadDailyShieldDayKey(): String = prefs.getString("shield_day_key", "") ?: ""
+    fun loadDailyShieldPnl(): Double = prefs.getString("shield_daily_pnl", "0.0")?.toDoubleOrNull() ?: 0.0
+    fun loadDailyShieldKill(): Boolean = prefs.getBoolean("shield_kill_triggered", false)
+
     companion object {
         fun defaultSettings(): JSONObject = JSONObject().apply {
             put("mode", "ZERO_FEE_SAFE")
@@ -155,7 +167,7 @@ class SecureKeyStore(context: Context) {
             put("activeSymbol", "BTC_USDT")
             put("timeframe", "Min5")
             put("watchlist", "BTC_USDT,ETH_USDT,SOL_USDT,BNB_USDT,XRP_USDT,DOGE_USDT,ADA_USDT,AVAX_USDT,SUI_USDT,LINK_USDT,DOT_USDT,LTC_USDT,BCH_USDT,NEAR_USDT,APT_USDT,TON_USDT,TRX_USDT,UNI_USDT,AAVE_USDT,OP_USDT,ARB_USDT,ENA_USDT,HYPE_USDT,PEPE_USDT,WIF_USDT,TIA_USDT,INJ_USDT,RENDER_USDT,WLD_USDT,SEI_USDT")
-            put("minAiScore", 72)
+            put("minAiScore", 74)
             put("leverage", 5)
             put("riskUsdt", 25.0)
             put("accountBalanceUsdt", 500.0)
@@ -191,6 +203,21 @@ class SecureKeyStore(context: Context) {
             put("maxMarginSharePct", 25.0)
             // v1.7 Per-Coin Fee Detection & 30 Zero-Fee Watchlist
             put("zeroFeeOnlyFilter", false)
+            // v2.0 Real Trading Separation, Dead-Coin Filter & Limit Order Watcher
+            put("hideDeadCoins", true)
+            put("minAtrPct", 0.16)
+            put("maxSpreadPct", 0.085)
+            put("limitWatchTtlMin", 20)
+            put("simModeEnabled", false)
+            // v2.0.2 7-Day Stability: Funding-Reset & Weekend Thin-Book Guards
+            put("fundingGuardEnabled", true)
+            put("weekendGuardEnabled", true)
+            // v2.0.3 30-Day Monthly Cycle Protection
+            put("maxAtrPct", 1.80)
+            put("toxicQuarantineEnabled", true)
+            put("defensiveRiskEnabled", true)
+            // v2.0.4 24-Hour Intraday Session Guard
+            put("intradaySessionGuardEnabled", true)
         }
     }
 }

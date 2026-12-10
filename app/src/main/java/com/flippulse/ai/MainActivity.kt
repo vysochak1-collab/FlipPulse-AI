@@ -59,11 +59,7 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    101
-                )
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
             }
         }
     }
@@ -77,161 +73,150 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun jsonResult(ok: Boolean, msg: String): String =
+        JSONObject().apply { put("ok", ok); put("msg", msg) }.toString()
+
     inner class AndroidBridge {
 
         @JavascriptInterface
-        fun getState(): String {
-            return FlipMonitorService.instance?.getUiStateJson()
-                ?: JSONObject().put("botStage", "Запуск фонового двигуна...").toString()
+        fun getState(): String =
+            FlipMonitorService.instance?.getUiStateJson()
+                ?: JSONObject().put("botStage", "Запуск FlipPulse v2.0...").toString()
+
+        @JavascriptInterface
+        fun saveSettings(jsonStr: String): Boolean =
+            FlipMonitorService.instance?.updateSettings(jsonStr) ?: false
+
+        @JavascriptInterface
+        fun toggleScan(): Boolean =
+            FlipMonitorService.instance?.toggleScanning() ?: false
+
+        // ===== REAL TRADES =====
+        @JavascriptInterface
+        fun takeRealTrade(symbol: String, customEntryStr: String): String {
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
+            val customEntry = customEntryStr.trim().replace(",", ".").toDoubleOrNull() ?: 0.0
+            val (ok, msg) = svc.takeRealTradeFromSignal(symbol, customEntry)
+            return jsonResult(ok, msg)
         }
 
         @JavascriptInterface
-        fun saveSettings(jsonStr: String): Boolean {
-            return FlipMonitorService.instance?.updateSettings(jsonStr) ?: false
+        fun markRealTradeBe(tradeId: String): Boolean =
+            FlipMonitorService.instance?.markRealTradeBreakeven(tradeId) ?: false
+
+        @JavascriptInterface
+        fun closeRealTrade(tradeId: String, reason: String, customExitStr: String): Boolean {
+            val customExit = customExitStr.trim().replace(",", ".").toDoubleOrNull() ?: 0.0
+            return FlipMonitorService.instance?.closeRealTrade(tradeId, reason, customExit) ?: false
+        }
+
+        // ===== WATCHING LIMITS =====
+        @JavascriptInterface
+        fun addWatchingLimit(symbol: String, customLimitStr: String): String {
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
+            val customLimit = customLimitStr.trim().replace(",", ".").toDoubleOrNull() ?: 0.0
+            val (ok, msg) = svc.addWatchingLimitFromSignal(symbol, customLimit)
+            return jsonResult(ok, msg)
         }
 
         @JavascriptInterface
-        fun toggleScan(): Boolean {
-            return FlipMonitorService.instance?.toggleScanning() ?: false
+        fun convertWatchToReal(watchId: String): String {
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
+            val (ok, msg) = svc.convertWatchToRealTrade(watchId)
+            return jsonResult(ok, msg)
         }
 
+        @JavascriptInterface
+        fun cancelWatchingLimit(watchId: String): Boolean =
+            FlipMonitorService.instance?.cancelWatchingLimit(watchId) ?: false
+
+        // ===== ISOLATED SIMULATOR =====
+        @JavascriptInterface
+        fun clearSimHistory(): Boolean {
+            FlipMonitorService.instance?.clearSimulatorHistory()
+            return true
+        }
+
+        // ===== MEXC API & TELEGRAM & OTA =====
         @JavascriptInterface
         fun saveApiKeys(apiKey: String, apiSecret: String): Boolean {
-            FlipMonitorService.instance?.saveApiCredentials(apiKey, apiSecret)
-            return true
+            FlipMonitorService.instance?.saveApiCredentials(apiKey, apiSecret); return true
         }
 
         @JavascriptInterface
         fun clearApiKeys(): Boolean {
-            FlipMonitorService.instance?.clearApiCredentials()
-            return true
+            FlipMonitorService.instance?.clearApiCredentials(); return true
         }
 
         @JavascriptInterface
         fun testApi(apiKey: String, apiSecret: String, marketType: String): String {
-            val svc = FlipMonitorService.instance ?: return JSONObject().apply {
-                put("ok", false)
-                put("msg", "Сервіс ще не запущений")
-            }.toString()
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
             val (ok, msg) = svc.testApiCredentials(apiKey, apiSecret, marketType)
-            return JSONObject().apply {
-                put("ok", ok)
-                put("msg", msg)
-            }.toString()
+            return jsonResult(ok, msg)
         }
 
-        // Telegram Bridge
         @JavascriptInterface
         fun saveTelegram(botToken: String, chatId: String): Boolean {
-            FlipMonitorService.instance?.saveTelegramCredentials(botToken, chatId)
-            return true
+            FlipMonitorService.instance?.saveTelegramCredentials(botToken, chatId); return true
         }
 
         @JavascriptInterface
         fun clearTelegram(): Boolean {
-            FlipMonitorService.instance?.clearTelegramCredentials()
-            return true
+            FlipMonitorService.instance?.clearTelegramCredentials(); return true
         }
 
         @JavascriptInterface
         fun testTelegram(botToken: String, chatId: String): String {
-            val svc = FlipMonitorService.instance ?: return JSONObject().apply {
-                put("ok", false)
-                put("msg", "Сервіс ще не запущений")
-            }.toString()
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
             val (ok, msg) = svc.testTelegram(botToken, chatId)
-            return JSONObject().apply {
-                put("ok", ok)
-                put("msg", msg)
-            }.toString()
+            return jsonResult(ok, msg)
         }
 
         @JavascriptInterface
         fun sendTelegramReport(): String {
-            val svc = FlipMonitorService.instance ?: return JSONObject().apply {
-                put("ok", false)
-                put("msg", "Сервіс ще не запущений")
-            }.toString()
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
             val (ok, msg) = svc.sendTelegramReportNow()
-            return JSONObject().apply {
-                put("ok", ok)
-                put("msg", msg)
-            }.toString()
+            return jsonResult(ok, msg)
         }
 
-        // GitHub OTA Updater Bridge
         @JavascriptInterface
         fun saveGithubToken(token: String): Boolean {
-            FlipMonitorService.instance?.saveGithubToken(token)
-            return true
+            FlipMonitorService.instance?.saveGithubToken(token); return true
         }
 
         @JavascriptInterface
         fun clearGithubToken(): Boolean {
-            FlipMonitorService.instance?.clearGithubToken()
-            return true
+            FlipMonitorService.instance?.clearGithubToken(); return true
         }
 
         @JavascriptInterface
         fun checkAppUpdate(): String {
             val svc = FlipMonitorService.instance ?: return JSONObject().apply {
-                put("ok", false)
-                put("message", "Сервіс ще не запущений")
+                put("ok", false); put("message", "Сервіс ще не запущений")
             }.toString()
             return svc.checkForAppUpdate().toString()
         }
 
         @JavascriptInterface
         fun downloadAndInstallUpdate(forceReinstall: Boolean): Boolean {
-            FlipMonitorService.instance?.downloadAndInstallAppUpdate(forceReinstall)
-            return true
-        }
-
-        @JavascriptInterface
-        fun openUrlExternal(url: String) {
-            runOnUiThread {
-                try {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                } catch (_: Exception) {
-                }
-            }
+            FlipMonitorService.instance?.downloadAndInstallAppUpdate(forceReinstall); return true
         }
 
         @JavascriptInterface
         fun autoLoadZeroFeeWatchlist(): String {
-            val svc = FlipMonitorService.instance ?: return JSONObject().apply {
-                put("ok", false)
-                put("msg", "Сервіс ще не запущений")
-            }.toString()
+            val svc = FlipMonitorService.instance ?: return jsonResult(false, "Сервіс ще не запущений")
             val (ok, msg) = svc.autoLoadZeroFeeWatchlist()
-            return JSONObject().apply {
-                put("ok", ok)
-                put("msg", msg)
-            }.toString()
+            return jsonResult(ok, msg)
         }
 
         @JavascriptInterface
         fun resetKillSwitch(): Boolean {
-            FlipMonitorService.instance?.resetKillSwitch()
-            return true
+            FlipMonitorService.instance?.resetKillSwitch(); return true
         }
 
         @JavascriptInterface
-        fun manualPaperEntry(symbol: String): Boolean {
-            return FlipMonitorService.instance?.forceManualPaperEntry(symbol) ?: false
-        }
-
-        @JavascriptInterface
-        fun closePosition(posId: String): Boolean {
-            return FlipMonitorService.instance?.closePositionManually(posId) ?: false
-        }
-
-        @JavascriptInterface
-        fun importAiMemory(rawJson: String): Boolean {
-            return FlipMonitorService.instance?.importAiMemory(rawJson) ?: false
-        }
+        fun importAiMemory(rawJson: String): Boolean =
+            FlipMonitorService.instance?.importAiMemory(rawJson) ?: false
 
         @JavascriptInterface
         fun copyToClipboard(text: String): Boolean {
@@ -246,6 +231,16 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
+        @JavascriptInterface
+        fun openUrlExternal(url: String) {
+            runOnUiThread {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         private fun findInstalledMexcPackage(): String? {
             val known = listOf("com.mexcpro.client", "com.mexc.global", "com.mexc.app")
             for (pkg in known) {
@@ -253,8 +248,7 @@ class MainActivity : AppCompatActivity() {
             }
             return try {
                 val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                val apps = packageManager.queryIntentActivities(mainIntent, 0)
-                apps.firstOrNull {
+                packageManager.queryIntentActivities(mainIntent, 0).firstOrNull {
                     val p = it.activityInfo?.packageName?.lowercase() ?: ""
                     p.contains("mexc") && !p.contains("flippulse")
                 }?.activityInfo?.packageName
@@ -267,13 +261,10 @@ class MainActivity : AppCompatActivity() {
         fun requestOverlayPermission() {
             runOnUiThread {
                 try {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    ).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(intent)
+                    startActivity(
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
                 } catch (_: Exception) {
                 }
             }
@@ -303,14 +294,9 @@ class MainActivity : AppCompatActivity() {
                 svc.showFloatingHudForSymbol(symbol)
             }
             runOnUiThread {
-                val url = if (marketType == "SPOT") {
-                    "https://www.mexc.com/exchange/$symbol"
-                } else {
-                    "https://futures.mexc.com/exchange/$symbol"
-                }
+                val url = if (marketType == "SPOT") "https://www.mexc.com/exchange/$symbol" else "https://futures.mexc.com/exchange/$symbol"
                 val mexcPkg = findInstalledMexcPackage()
                 if (mexcPkg != null) {
-                    // 1. Try opening exact pair inside native MEXC Android app via App Link
                     val deepIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                         setPackage(mexcPkg)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -320,10 +306,8 @@ class MainActivity : AppCompatActivity() {
                             startActivity(deepIntent)
                             Toast.makeText(applicationContext, "Відкрито MEXC App ($symbol)", Toast.LENGTH_SHORT).show()
                             return@runOnUiThread
-                        } catch (_: Exception) {
-                        }
+                        } catch (_: Exception) {}
                     }
-                    // 2. Otherwise launch native MEXC Android app directly (no slow web browser!)
                     val launchIntent = packageManager.getLaunchIntentForPackage(mexcPkg)?.apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
@@ -332,11 +316,9 @@ class MainActivity : AppCompatActivity() {
                             startActivity(launchIntent)
                             Toast.makeText(applicationContext, "Відкрито MEXC App — пара: ${symbol.replace("_USDT", "")}", Toast.LENGTH_SHORT).show()
                             return@runOnUiThread
-                        } catch (_: Exception) {
-                        }
+                        } catch (_: Exception) {}
                     }
                 }
-                // 3. Fallback to web browser only if native MEXC app is not installed
                 openUrlExternal(url)
             }
         }

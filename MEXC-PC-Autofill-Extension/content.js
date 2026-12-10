@@ -51,6 +51,16 @@
     window.postMessage(Object.assign({ source: "FP_EXT_TO_PAGE", reqId, action }, data), "*");
   }
 
+  function sendPhoneAction(action) {
+    const sym = (activePayload && activePayload.sym) || detectCurrentSymbol();
+    if (!bridgeUrl || !sym) {
+      updateHudStatus("Введи IP телефону (PC Bridge) вище і натисни «Синхр.».");
+      return;
+    }
+    chrome.runtime.sendMessage({ type: "FP_SEND_ACTION", url: bridgeUrl, action, symbol: sym }, (resp) => {
+      updateHudStatus((resp && resp.msg) ? resp.msg : "Надіслано на телефон!");
+    });
+  }
   function updateHudStatus(msg) {
     const el = document.getElementById("fp-hud-status");
     if (el) el.textContent = msg;
@@ -130,7 +140,7 @@
       hud.id = "flippulse-hud";
       hud.innerHTML =
         '<div class="fp-head">' +
-          '<div class="fp-title" id="fp-title-el">⚡ FLIPPULSE v1.8.1</div>' +
+          '<div class="fp-title" id="fp-title-el">⚡ FLIPPULSE v2.0.1</div>' +
           '<button class="fp-close" id="fp-close-btn" title="Згорнути">×</button>' +
         '</div>' +
         '<div class="fp-body">' +
@@ -149,9 +159,13 @@
           '<div class="fp-log" id="fp-hud-status">Введи IP з телефону і натисни «Синхр.» (або перейди з PC_FlipDesk / Telegram).</div>' +
           '<div class="fp-btns">' +
             '<button class="fp-btn" id="fp-fill-btn">⚡ Заповнити форму</button>' +
-            '<button class="fp-btn amber" id="fp-lev-btn">Плече</button>' +
+            '<button class="fp-btn amber" id="fp-lev-btn">Плече</button>
+          </div>
+          <div class="fp-btns" style="margin-top:5px;">
+            <button class="fp-btn dark" style="flex:1;" id="fp-take-btn">✅ Взяв угоду</button>
+            <button class="fp-btn dark" style="flex:1;" id="fp-watch-btn">⏳ Очікую (ліміт)</button>' +
           '</div>' +
-          '<div class="fp-safe">🛡 Anti-Ban v1.8.1 · MAIN-world React · ордер НЕ відправляється автоматично</div>' +
+          '<div class="fp-safe">🛡 Anti-Ban v2.0.1 · MAIN-world React · ордер НЕ відправляється автоматично</div>' +
         '</div>';
       document.body.appendChild(hud);
 
@@ -166,6 +180,8 @@
         if (f) f.style.display = "block";
       };
       document.getElementById("fp-fill-btn").onclick = () => runAutofill(false);
+      document.getElementById("fp-take-btn").onclick = () => sendPhoneAction("TAKE_REAL");
+      document.getElementById("fp-watch-btn").onclick = () => sendPhoneAction("WATCH_LIMIT");
       document.getElementById("fp-lev-btn").onclick = () => {
         if (activePayload && isValidNum(activePayload.lev)) {
           callMainWorld("LEVERAGE", { lev: activePayload.lev }, (res) => {
@@ -180,7 +196,7 @@
           chrome.storage.local.set({ fp_bridge_url: val });
         }
         if (!bridgeTimer && bridgeUrl) {
-          bridgeTimer = setInterval(() => pullFromPhoneBridge(false), 3000);
+          bridgeTimer = setInterval(() => { if (!document.hidden) pullFromPhoneBridge(false); }, 3000);
         }
         pullFromPhoneBridge(true);
       };
@@ -237,11 +253,12 @@
         const pl = sig.positionPlan || {};
         const stg = sig.signalStage || "SCAN";
         const effDir = (sig.direction && sig.direction !== "NEUTRAL") ? sig.direction : ((sig.prepareSide && sig.prepareSide !== "NONE") ? sig.prepareSide : "ОЧІКУВАННЯ");
-        const actionable = (stg === "ENTER" || stg === "PREPARE") && (effDir === "LONG" || effDir === "SHORT") && isValidNum(sig.entryPrice);
+        const isDead = !!sig.isDeadCoin;
+        const actionable = !isDead && (stg === "ENTER" || stg === "PREPARE") && (effDir === "LONG" || effDir === "SHORT") && isValidNum(sig.entryPrice);
         activePayload = {
           sym: sig.symbol || curSym,
-          dir: effDir,
-          stage: stg,
+          dir: isDead ? "МЕРТВА" : effDir,
+          stage: isDead ? "DEAD" : stg,
           entry: actionable ? fmtNum(sig.entryPrice) : "--",
           sl: actionable ? fmtNum(sig.stopLoss) : "--",
           tp: actionable ? fmtNum(sig.takeProfit2) : "--",
@@ -294,7 +311,7 @@
           const inp = document.getElementById("fp-bridge-in");
           if (inp && !inp.value) inp.value = bridgeUrl;
           if (!bridgeTimer) {
-            bridgeTimer = setInterval(() => pullFromPhoneBridge(false), 3000);
+            bridgeTimer = setInterval(() => { if (!document.hidden) pullFromPhoneBridge(false); }, 3000);
           }
         }
       });
@@ -317,5 +334,6 @@
     }
   });
 
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && bridgeUrl) pullFromPhoneBridge(false); });
   init();
 })();

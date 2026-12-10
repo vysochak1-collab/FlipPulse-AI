@@ -31,7 +31,10 @@ class TelegramNotifier {
     }
 
     private fun esc(s: String): String =
-        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        s.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
 
     private fun buildMexcAutofillUrl(sig: FlipSignal, marketType: String): String {
         val base = if (marketType == "SPOT") {

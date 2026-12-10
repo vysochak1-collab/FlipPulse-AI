@@ -30,10 +30,11 @@
     try {
       el.focus();
       const prevVal = el.value;
-      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      const propDesc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+      const nativeSetter = propDesc && propDesc.set ? propDesc.set : null;
 
       // Step 1: Set native value + reset React's real MAIN-world _valueTracker
-      nativeSetter.call(el, val);
+      if (nativeSetter) nativeSetter.call(el, val); else el.value = val;
       if (el._valueTracker) {
         el._valueTracker.setValue(prevVal === val ? "" : prevVal);
       }
@@ -46,7 +47,7 @@
       const propsKey = Object.keys(el).find((k) => k.startsWith("__reactProps$") || k.startsWith("__reactEventHandlers$"));
       if (propsKey && el[propsKey] && typeof el[propsKey].onChange === "function") {
         // Re-ensure DOM value is set right before calling React handler
-        if (el.value !== val) nativeSetter.call(el, val);
+        if (el.value !== val) if (nativeSetter) nativeSetter.call(el, val); else el.value = val;
         try {
           el[propsKey].onChange({
             target: el,

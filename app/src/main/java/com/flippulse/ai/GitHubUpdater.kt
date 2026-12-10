@@ -287,6 +287,15 @@ class GitHubUpdater(private val context: Context) {
         }
     }
 
+    suspend fun downloadAndInstallAsync(
+        owner: String,
+        repo: String,
+        patToken: String,
+        forceReinstall: Boolean = false
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        downloadAndInstall(owner, repo, patToken, forceReinstall)
+    }
+
     private fun isValidApkZip(file: File): Boolean {
         if (!file.exists() || file.length() < 10_000L) return false
         return try {

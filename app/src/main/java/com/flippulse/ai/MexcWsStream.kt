@@ -12,6 +12,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPInputStream
 
 data class LiveTick(
@@ -36,7 +38,12 @@ class MexcWsStream(
 
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private var pingTask: ScheduledFuture<*>? = null
+    private var reconnectTask: ScheduledFuture<*>? = null
+    @Volatile
     private var webSocket: WebSocket? = null
+
+    private val reconnectScheduled = AtomicBoolean(false)
+    private val reconnectAttempts = AtomicInteger(0)
 
     @Volatile
     var isConnected: Boolean = false
@@ -54,16 +61,28 @@ class MexcWsStream(
         val next = symbols.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toMutableSet()
         next.add("BTC_USDT")
         watchSet = next
+        liveTicks.keys.retainAll(next)
+        subscribedSingleTickers.retainAll(next)
         val ws = webSocket
         if (isConnected && ws != null) {
             subscribeMissingSingleTickersPaced(ws)
         }
     }
 
+    fun forceImmediateReconnect() {
+        if (stopped || scheduler.isShutdown) return
+        if (isConnected && (System.currentTimeMillis() - lastMessageAtMs) < 12_000L) return
+        reconnectTask?.cancel(false)
+        reconnectScheduled.set(false)
+        reconnectAttempts.set(0)
+        scheduler.execute {
+            if (!stopped) connect()
+        }
+    }
+
     private fun subscribeMissingSingleTickersPaced(ws: WebSocket) {
         val missing = watchSet.filter { !subscribedSingleTickers.contains(it) }
         if (missing.isEmpty() || scheduler.isShutdown) return
-        // Pace 30+ subscriptions 110ms apart so MEXC edge WS accepts every symbol cleanly
         missing.forEachIndexed { idx, sym ->
             scheduler.schedule({
                 if (!stopped && isConnected && webSocket === ws && subscribedSingleTickers.add(sym)) {
@@ -78,6 +97,8 @@ class MexcWsStream(
 
     fun start() {
         stopped = false
+        reconnectAttempts.set(0)
+        reconnectScheduled.set(false)
         connect()
     }
 
@@ -85,25 +106,43 @@ class MexcWsStream(
         stopped = true
         isConnected = false
         pingTask?.cancel(true)
+        reconnectTask?.cancel(true)
+        reconnectScheduled.set(false)
         subscribedSingleTickers.clear()
+        val old = webSocket
+        webSocket = null
         try {
-            webSocket?.close(1000, "Stopped")
+            old?.close(1000, "Stopped")
         } catch (_: Exception) {
         }
-        webSocket = null
         scheduler.shutdownNow()
     }
 
+    @Synchronized
     private fun connect() {
         if (stopped) return
+        reconnectScheduled.set(false)
+        pingTask?.cancel(true)
+        val prev = webSocket
+        webSocket = null
+        if (prev != null) {
+            try { prev.cancel() } catch (_: Exception) {}
+        }
+
         val req = Request.Builder()
             .url("wss://contract.mexc.com/edge")
-            .header("User-Agent", "FlipPulseAI/1.7")
+            .header("User-Agent", "FlipPulseAI/2.1.0")
             .build()
 
-        webSocket = client.newWebSocket(req, object : WebSocketListener() {
+        val createdWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (stopped || webSocket !== ws) {
+                    try { ws.close(1000, "Superseded") } catch (_: Exception) {}
+                    return
+                }
                 isConnected = true
+                reconnectAttempts.set(0)
+                reconnectScheduled.set(false)
                 lastMessageAtMs = System.currentTimeMillis()
                 subscribedSingleTickers.clear()
                 onStatus(true, "MEXC WebSocket підключено (${watchSet.size} пар · живий OI/Funding)")
@@ -113,10 +152,12 @@ class MexcWsStream(
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (webSocket !== ws) return
                 processRawJson(text)
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                if (webSocket !== ws) return
                 val decoded = try {
                     GZIPInputStream(ByteArrayInputStream(bytes.toByteArray())).bufferedReader(Charsets.UTF_8).use { it.readText() }
                 } catch (_: Exception) {
@@ -126,6 +167,8 @@ class MexcWsStream(
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                // Identity check prevents cancelled stale sockets from causing duplicate reconnect storms!
+                if (webSocket !== ws) return
                 isConnected = false
                 pingTask?.cancel(true)
                 subscribedSingleTickers.clear()
@@ -134,12 +177,14 @@ class MexcWsStream(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (webSocket !== ws) return
                 isConnected = false
                 pingTask?.cancel(true)
                 subscribedSingleTickers.clear()
                 if (!stopped) scheduleReconnect()
             }
         })
+        webSocket = createdWs
     }
 
     private fun processRawJson(text: String) {
@@ -216,6 +261,21 @@ class MexcWsStream(
         pingTask?.cancel(true)
         pingTask = scheduler.scheduleAtFixedRate({
             try {
+                if (stopped || webSocket !== ws) {
+                    pingTask?.cancel(false)
+                    return@scheduleAtFixedRate
+                }
+                val now = System.currentTimeMillis()
+                if (isConnected && lastMessageAtMs > 0L && (now - lastMessageAtMs) > 45_000L) {
+                    isConnected = false
+                    pingTask?.cancel(false)
+                    subscribedSingleTickers.clear()
+                    webSocket = null // Detach BEFORE cancel() so onFailure() does not double-schedule!
+                    onStatus(false, "WebSocket Watchdog: тиша > 45с, чисте перепідключення...")
+                    try { ws.cancel() } catch (_: Exception) {}
+                    scheduleReconnect()
+                    return@scheduleAtFixedRate
+                }
                 if (isConnected) {
                     ws.send("""{"method":"ping"}""")
                 }
@@ -226,8 +286,18 @@ class MexcWsStream(
 
     private fun scheduleReconnect() {
         if (stopped || scheduler.isShutdown) return
-        scheduler.schedule({
+        if (!reconnectScheduled.compareAndSet(false, true)) return
+        val attempt = reconnectAttempts.getAndIncrement().coerceAtMost(4)
+        // Capped exponential backoff: 4s -> 8s -> 16s -> 32s -> 60s
+        val delaySec = when (attempt) {
+            0 -> 4L
+            1 -> 8L
+            2 -> 16L
+            3 -> 32L
+            else -> 60L
+        }
+        reconnectTask = scheduler.schedule({
             if (!stopped) connect()
-        }, 4, TimeUnit.SECONDS)
+        }, delaySec, TimeUnit.SECONDS)
     }
 }
