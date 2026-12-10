@@ -84,12 +84,21 @@
     document.body.appendChild(fab);
   }
 
+  function isActionableSignal(p) {
+    if (!p) return false;
+    const stg = String(p.stage || "SCAN").toUpperCase();
+    const dir = String(p.dir || "NONE").toUpperCase();
+    if (stg !== "ENTER" && stg !== "PREPARE") return false;
+    if (dir !== "LONG" && dir !== "SHORT") return false;
+    return isValidNum(p.entry) && isValidNum(p.sl) && isValidNum(p.tp);
+  }
+
   function runAutofill(silent) {
-    if (!activePayload || !isValidNum(activePayload.entry)) {
-      if (!silent) updateHudStatus("Немає цифр сигналу — натисни «Синхр.» або відкрий пару з PC_FlipDesk / Telegram.");
+    if (!activePayload || !isActionableSignal(activePayload)) {
+      if (!silent) updateHudStatus("⛔ ЗАРАЗ НЕМАЄ СИГНАЛУ (SCAN) — не заходь у ринок! Чекай 🟡 ПІДГОТОВКА або 🟢 ВХІД ЗАРАЗ.");
       return;
     }
-    if (!silent) updateHudStatus("Перемикання на Limit та вставка значень...");
+    if (!silent) updateHudStatus("Перемикання на Limit (0% Maker) та вставка значень...");
     callMainWorld("AUTOFILL", { payload: activePayload }, (res) => {
       if (res && res.msg) {
         if (!silent || res.ok) updateHudStatus(res.msg);
@@ -121,7 +130,7 @@
       hud.id = "flippulse-hud";
       hud.innerHTML =
         '<div class="fp-head">' +
-          '<div class="fp-title" id="fp-title-el">⚡ FLIPPULSE v1.8</div>' +
+          '<div class="fp-title" id="fp-title-el">⚡ FLIPPULSE v1.8.1</div>' +
           '<button class="fp-close" id="fp-close-btn" title="Згорнути">×</button>' +
         '</div>' +
         '<div class="fp-body">' +
@@ -142,7 +151,7 @@
             '<button class="fp-btn" id="fp-fill-btn">⚡ Заповнити форму</button>' +
             '<button class="fp-btn amber" id="fp-lev-btn">Плече</button>' +
           '</div>' +
-          '<div class="fp-safe">🛡 Anti-Ban v1.8 · MAIN-world React · ордер НЕ відправляється автоматично</div>' +
+          '<div class="fp-safe">🛡 Anti-Ban v1.8.1 · MAIN-world React · ордер НЕ відправляється автоматично</div>' +
         '</div>';
       document.body.appendChild(hud);
 
@@ -226,18 +235,20 @@
           return;
         }
         const pl = sig.positionPlan || {};
-        const effDir = sig.direction && sig.direction !== "NEUTRAL" ? sig.direction : (sig.prepareSide || "LONG");
+        const stg = sig.signalStage || "SCAN";
+        const effDir = (sig.direction && sig.direction !== "NEUTRAL") ? sig.direction : ((sig.prepareSide && sig.prepareSide !== "NONE") ? sig.prepareSide : "ОЧІКУВАННЯ");
+        const actionable = (stg === "ENTER" || stg === "PREPARE") && (effDir === "LONG" || effDir === "SHORT") && isValidNum(sig.entryPrice);
         activePayload = {
           sym: sig.symbol || curSym,
           dir: effDir,
-          stage: sig.signalStage || "SCAN",
-          entry: fmtNum(sig.entryPrice),
-          sl: fmtNum(sig.stopLoss),
-          tp: fmtNum(sig.takeProfit2),
-          margin: pl.marginUsdt ? Number(pl.marginUsdt).toFixed(2) : "10.00",
-          usdt: pl.notionalUsdt ? Number(pl.notionalUsdt).toFixed(1) : "50.0",
-          qty: pl.qtyCoins ? Number(pl.qtyCoins).toFixed(5) : "0.001",
-          lev: String(pl.recommendedLeverage || 5)
+          stage: stg,
+          entry: actionable ? fmtNum(sig.entryPrice) : "--",
+          sl: actionable ? fmtNum(sig.stopLoss) : "--",
+          tp: actionable ? fmtNum(sig.takeProfit2) : "--",
+          margin: actionable && pl.marginUsdt ? Number(pl.marginUsdt).toFixed(2) : "--",
+          usdt: actionable && pl.notionalUsdt ? Number(pl.notionalUsdt).toFixed(1) : "--",
+          qty: actionable && pl.qtyCoins ? Number(pl.qtyCoins).toFixed(5) : "--",
+          lev: actionable && pl.recommendedLeverage ? String(pl.recommendedLeverage) : "--"
         };
         if (hudOpen) {
           openOrUpdateHud(activePayload);

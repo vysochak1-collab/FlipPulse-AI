@@ -245,8 +245,21 @@ class FloatingHudOverlay(private val context: Context) {
 
     private fun bindSignal(sig: FlipSignal) {
         val p = sig.positionPlan
-        val dir = if (sig.direction != "NEUTRAL") sig.direction else sig.prepareSide
         val symShort = sig.symbol.replace("_USDT", "")
+        val actionable = (sig.signalStage == "ENTER" || sig.signalStage == "PREPARE") && sig.entryPrice > 0.0
+        if (!actionable) {
+            rootView?.background = roundedBg("#EE0B1120", "#475569", 12)
+            titleView?.text = "⏸ $symShort · НЕМАЄ СИГНАЛУ (${sig.aiScore}%)"
+            curEntry = ""; curUsdt = ""; curMargin = ""; curSl = ""; curTp = ""
+            chipEntry?.text = "Вхід: чекай"
+            chipUsdt?.text = "USDT: --"
+            chipMargin?.text = "Маржа: --"
+            chipSl?.text = "SL: --"
+            chipTp?.text = "TP: --"
+            statusView?.text = "⛔ Зараз SCAN — не відкривай угоду! Чекай 🟢 ВХІД"
+            return
+        }
+        val dir = if (sig.direction != "NEUTRAL") sig.direction else sig.prepareSide
         val lev = p.recommendedLeverage.coerceIn(1, 50)
         val borderColor = when {
             sig.signalStage == "PREPARE" -> "#F59E0B"
@@ -267,6 +280,7 @@ class FloatingHudOverlay(private val context: Context) {
         chipMargin?.text = "Маржа $curMargin"
         chipSl?.text = "SL $curSl"
         chipTp?.text = "TP $curTp"
+        statusView?.text = "✅ Заходь ТІЛЬКИ Limit (0% Maker), не Market!"
     }
 
     private fun copyValue(label: String, value: String) {

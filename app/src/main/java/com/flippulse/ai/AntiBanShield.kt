@@ -16,6 +16,7 @@ class AntiBanShield {
 
     private val requestTimestamps = CopyOnWriteArrayList<Long>()
     private val orderTimestamps = CopyOnWriteArrayList<Long>()
+    private val directionHistory = CopyOnWriteArrayList<Pair<Long, String>>()
     private val symbolLastTradeMs = ConcurrentHashMap<String, Long>()
     private val orderCreatedAtMs = ConcurrentHashMap<String, Long>()
 
@@ -47,7 +48,8 @@ class AntiBanShield {
         symbol: String,
         expectedMovePct: Double,
         settings: JSONObject,
-        isLiveApi: Boolean
+        isLiveApi: Boolean,
+        direction: String = ""
     ): ShieldDecision {
         checkDailyReset()
         pruneOldEntries()
@@ -67,6 +69,18 @@ class AntiBanShield {
                 false,
                 "Анти-Бан ліміт: $maxPerHour ордерів/год досягнуто (захист від HFT-тригера)"
             )
+        }
+
+        // Same-direction correlation guard: max 2 trades in the same direction within 15 min
+        if (direction == "LONG" || direction == "SHORT") {
+            val cutoff15m = System.currentTimeMillis() - 900_000L
+            val sameDirRecent = directionHistory.count { it.first >= cutoff15m && it.second == direction }
+            if (sameDirRecent >= 2) {
+                return ShieldDecision(
+                    false,
+                    "Анти-Кореляція: вже $sameDirRecent угоди $direction за 15 хв (захист від серії односторонніх стопів)"
+                )
+            }
         }
 
         val cooldownSec = settings.optInt("symbolCooldownSec", 300)
@@ -99,11 +113,12 @@ class AntiBanShield {
     }
 
     @Synchronized
-    fun recordOrderPlaced(symbol: String, orderId: String) {
+    fun recordOrderPlaced(symbol: String, orderId: String, direction: String = "") {
         val now = System.currentTimeMillis()
         orderTimestamps.add(now)
         symbolLastTradeMs[symbol] = now
         orderCreatedAtMs[orderId] = now
+        if (direction == "LONG" || direction == "SHORT") directionHistory.add(now to direction)
     }
 
     fun canCancelOrder(orderId: String): ShieldDecision {
@@ -146,6 +161,7 @@ class AntiBanShield {
         val now = System.currentTimeMillis()
         requestTimestamps.removeAll { now - it > 10_000L }
         orderTimestamps.removeAll { now - it > 3_600_000L }
+        directionHistory.removeAll { now - it.first > 900_000L }
     }
 
     fun toJson(settings: JSONObject): JSONObject {

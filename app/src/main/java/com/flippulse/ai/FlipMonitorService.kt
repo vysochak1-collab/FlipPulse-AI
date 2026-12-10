@@ -323,14 +323,14 @@ class FlipMonitorService : Service() {
         val mode = settings.optString("mode", "ZERO_FEE_SAFE")
         val isLive = mode == "LIVE_API"
 
-        val decision = shield.canPlaceOrder(sig.symbol, sig.expectedMovePct, settings, isLive)
+        val decision = shield.canPlaceOrder(sig.symbol, sig.expectedMovePct, settings, isLive, sig.direction)
         if (!decision.allowed) {
             addLog("SHIELD", "${sig.symbol} ${sig.direction} (${sig.aiScore}%) заблоковано: ${decision.reason}")
             return
         }
 
         if (mode == "ZERO_FEE_SAFE") {
-            shield.recordOrderPlaced(sig.symbol, "sig_${sig.timestampMs}")
+            shield.recordOrderPlaced(sig.symbol, "sig_${sig.timestampMs}", sig.direction)
             val msg = "ФЛІП ${sig.direction} ${sig.symbol} [АКТУАЛЬНО] | AI ${sig.aiScore}% (${sig.grade}) | Вхід ${fmt(sig.entryPrice)} | TP ${fmt(sig.takeProfit2)}"
             addLog("LIVE", msg)
             if (settings.optBoolean("notificationsEnabled", true)) {
@@ -461,7 +461,7 @@ class FlipMonitorService : Service() {
                 put("pnlPct", 0.0)
             }
             activePositions.add(pos)
-            shield.recordOrderPlaced(sig.symbol, pos.optString("id"))
+            shield.recordOrderPlaced(sig.symbol, pos.optString("id"), sig.direction)
             val tag = if (isLiveTracked) "LIVE" else if (instantFill) "PAPER" else "LIMIT"
             val verb = if (pos.optBoolean("filled")) "Відкрито" else "Виставлено Maker-ліміт"
             addLog(

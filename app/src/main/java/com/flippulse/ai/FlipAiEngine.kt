@@ -849,25 +849,39 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             else -> "SKIP"
         }
 
+        // FIX v1.8.1: NEVER fabricate SHORT levels when signal is SCAN/NEUTRAL with no prepareSide!
+        val hasActionableSide = (direction != "NEUTRAL") || (prepareSide != "NONE")
         val refSideLong = if (direction != "NEUTRAL") isLong else (prepareSide == "LONG")
-        val sweepLevel = if (refSideLong) swingLow else swingHigh
+        val nearestSwing = if (abs(snapshot.lastPrice - swingLow) <= abs(swingHigh - snapshot.lastPrice)) swingLow else swingHigh
+        val sweepLevel = if (hasActionableSide) (if (refSideLong) swingLow else swingHigh) else nearestSwing
         val distToSweepPct = if (snapshot.lastPrice > 0.0) (abs(snapshot.lastPrice - sweepLevel) / snapshot.lastPrice) * 100.0 else 0.0
 
-        val entryPrice = when {
+        // FIX v1.8.1: Noise-proof SL floor (0.45% for BTC/ETH/BNB/TRX, 0.60% for volatile alts like DOGE/XRP/HYPE)
+        val majorSet = setOf("BTC_USDT", "ETH_USDT", "BNB_USDT", "TRX_USDT")
+        val minSlPct = if (symUpper in majorSet) 0.0045 else 0.0060
+
+        val calcEntry = when {
             isLong -> snapshot.lastPrice * (1.0 - 0.0002)
             isShort -> snapshot.lastPrice * (1.0 + 0.0002)
-            else -> snapshot.lastPrice
+            prepareSide == "LONG" -> snapshot.lastPrice * (1.0 - 0.0002)
+            prepareSide == "SHORT" -> snapshot.lastPrice * (1.0 + 0.0002)
+            else -> 0.0
         }
         val rawSlDist = when {
-            isLong -> max(entryPrice - min(last.low, prev.low) + atrBase * 0.30, atrBase * 0.95)
-            isShort -> max(max(last.high, prev.high) - entryPrice + atrBase * 0.30, atrBase * 0.95)
-            else -> atrBase
+            isLong -> max(calcEntry - min(last.low, prev.low) + atrBase * 0.35, atrBase * 1.20)
+            isShort -> max(max(last.high, prev.high) - calcEntry + atrBase * 0.35, atrBase * 1.20)
+            hasActionableSide -> atrBase * 1.20
+            else -> 0.0
         }
-        val slDist = rawSlDist.coerceIn(entryPrice * 0.0022, entryPrice * 0.025)
-        val stopLoss = if (refSideLong) entryPrice - slDist else entryPrice + slDist
-        val tp1 = if (refSideLong) entryPrice + slDist * (rrTarget * 0.6) else entryPrice - slDist * (rrTarget * 0.6)
-        val tp2 = if (refSideLong) entryPrice + slDist * rrTarget else entryPrice - slDist * rrTarget
-        val expectedMovePct = (abs(tp2 - entryPrice) / entryPrice) * 100.0
+        val slDist = if (hasActionableSide && calcEntry > 0.0) {
+            rawSlDist.coerceIn(calcEntry * minSlPct, calcEntry * 0.030)
+        } else 0.0
+
+        val entryPrice = if (hasActionableSide) calcEntry else 0.0
+        val stopLoss = if (hasActionableSide) (if (refSideLong) entryPrice - slDist else entryPrice + slDist) else 0.0
+        val tp1 = if (hasActionableSide) (if (refSideLong) entryPrice + slDist * (rrTarget * 0.6) else entryPrice - slDist * (rrTarget * 0.6)) else 0.0
+        val tp2 = if (hasActionableSide) (if (refSideLong) entryPrice + slDist * rrTarget else entryPrice - slDist * rrTarget) else 0.0
+        val expectedMovePct = if (hasActionableSide && entryPrice > 0.0) (abs(tp2 - entryPrice) / entryPrice) * 100.0 else 0.0
 
         val movedTowardTp = if (isLong) (snapshot.lastPrice - sweepLevel) else (sweepLevel - snapshot.lastPrice)
         val totalToTp1 = abs(tp1 - sweepLevel).coerceAtLeast(entryPrice * 0.001)
@@ -956,13 +970,19 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             }
         }
 
+        val showPlan = (signalStage == "ENTER" || signalStage == "PREPARE") && entryPrice > 0.0 && stopLoss > 0.0
+        val outEntry = if (showPlan) entryPrice else 0.0
+        val outSl = if (showPlan) stopLoss else 0.0
+        val outTp1 = if (showPlan) tp1 else 0.0
+        val outTp2 = if (showPlan) tp2 else 0.0
+
         val posPlan = computePositionPlan(
             depositUsdt = depositUsdt,
             riskPerTradePct = riskPerTradePct,
-            entryPrice = entryPrice,
-            stopLoss = stopLoss,
-            tp1 = tp1,
-            tp2 = tp2,
+            entryPrice = outEntry,
+            stopLoss = outSl,
+            tp1 = outTp1,
+            tp2 = outTp2,
             isLong = refSideLong,
             maxUserLeverage = maxSafeLeverage,
             maxMarginSharePct = maxMarginSharePct,
@@ -983,10 +1003,10 @@ class FlipAiEngine(private val store: SecureKeyStore) {
             regime = regime,
             btcCorrStatus = btcCorrStatus,
             livePrice = snapshot.lastPrice,
-            entryPrice = entryPrice,
-            stopLoss = stopLoss,
-            takeProfit1 = tp1,
-            takeProfit2 = tp2,
+            entryPrice = outEntry,
+            stopLoss = outSl,
+            takeProfit1 = outTp1,
+            takeProfit2 = outTp2,
             expectedMovePct = expectedMovePct,
             sweepLevel = sweepLevel,
             swingHigh = swingHigh,

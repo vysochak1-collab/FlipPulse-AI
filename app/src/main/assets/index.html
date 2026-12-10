@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>FlipPulse AI v1.8.0</title>
+<title>FlipPulse AI v1.8.1</title>
 <style>
   :root {
     --bg: #090d16;
@@ -292,7 +292,7 @@
 <div class="topbar">
   <div class="brand">
     <span id="scanDot" class="dot"></span>
-    <span id="appTitle">FlipPulse AI v1.8.0</span>
+    <span id="appTitle">FlipPulse AI v1.8.1</span>
   </div>
   <div class="badges">
     <span id="wsBadge" class="pill">WS...</span>
@@ -815,9 +815,10 @@ function renderState(s) {
     document.getElementById('sigTp').textContent = fmtPrice(sig.takeProfit2);
     const pl = sig.positionPlan;
     if (pl) {
-      document.getElementById('pLev').textContent = (pl.recommendedLeverage || 5) + 'x';
-      document.getElementById('pMargin').textContent = '$' + Number(pl.marginUsdt || 0).toFixed(2);
-      document.getElementById('pNotional').textContent = '$' + Number(pl.notionalUsdt || 0).toFixed(1);
+      const hasPlan = sig.entryPrice > 0 && pl.notionalUsdt > 0;
+      document.getElementById('pLev').textContent = hasPlan ? ((pl.recommendedLeverage || 5) + 'x') : '--';
+      document.getElementById('pMargin').textContent = hasPlan ? ('$' + Number(pl.marginUsdt || 0).toFixed(2)) : '--';
+      document.getElementById('pNotional').textContent = hasPlan ? ('$' + Number(pl.notionalUsdt || 0).toFixed(1)) : '--';
       document.getElementById('pRisk').textContent = '-$' + Number(pl.riskUsdt || 0).toFixed(2) + ' (' + Number(pl.riskPct || 0).toFixed(1) + '%)';
       document.getElementById('pTp2').textContent = '+$' + Number((pl.netProfitTp2Usdt !== undefined ? pl.netProfitTp2Usdt : pl.profitTp2Usdt) || 0).toFixed(2);
       document.getElementById('pLiq').textContent = fmtPrice(pl.estLiqPrice);
