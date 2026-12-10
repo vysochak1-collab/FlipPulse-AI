@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>FlipPulse AI v1.7.1</title>
+<title>FlipPulse AI v1.8.0</title>
 <style>
   :root {
     --bg: #090d16;
@@ -292,7 +292,7 @@
 <div class="topbar">
   <div class="brand">
     <span id="scanDot" class="dot"></span>
-    <span id="appTitle">FlipPulse AI v1.7.1</span>
+    <span id="appTitle">FlipPulse AI v1.8.0</span>
   </div>
   <div class="badges">
     <span id="wsBadge" class="pill">WS...</span>
@@ -395,8 +395,9 @@
         </div>
         <ul class="reasons" id="sigReasons"><li>Збір даних з біржі MEXC...</li></ul>
         <div class="btn-row">
-          <button class="green" onclick="openMexcCurrent()">Відкрити MEXC (0%)</button>
-          <button class="dark" onclick="paperEnterCurrent()">Тест Paper-Фліп</button>
+          <button class="green" onclick="openMexcCurrent()">⚡ Відкрити MEXC App (0%)</button>
+          <button class="dark" id="hudToggleBtn" onclick="toggleHudCurrent()">📌 Панель поверх MEXC</button>
+          <button class="dark small" onclick="paperEnterCurrent()">Paper</button>
         </div>
       </div>
     </div>
@@ -673,6 +674,10 @@ function renderState(s) {
     scanBtn.textContent = 'Старт';
   }
 
+  const hudBtn = document.getElementById('hudToggleBtn');
+  if (hudBtn) {
+    hudBtn.textContent = s.overlayShowing ? '✕ Сховати панель' : (s.canDrawOverlay ? '📌 Панель поверх MEXC' : '📌 Дозволити поверх MEXC');
+  }
   // WebSocket live status badge
   const wsB = document.getElementById('wsBadge');
   wsB.textContent = s.wsConnected ? 'WS LIVE' : 'REST';
@@ -1135,6 +1140,11 @@ function selectPairAndGo(sym) {
 }
 function setTf(tf) { updatePartialSettings({ timeframe: tf }); }
 function toggleScan() { if (hasBridge()) { window.AndroidBridge.toggleScan(); pollState(); } }
+function toggleHudCurrent() {
+  if (!hasBridge() || !appState) return;
+  window.AndroidBridge.toggleFloatingHud(appState.activeSymbol || 'BTC_USDT');
+  pollState();
+}
 function openMexcCurrent() {
   if (!hasBridge() || !appState) return;
   window.AndroidBridge.openMexcZeroFee(appState.activeSymbol || 'BTC_USDT', (appState.settings || {}).marketType || 'FUTURES');

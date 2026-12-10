@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -245,14 +246,99 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
+        private fun findInstalledMexcPackage(): String? {
+            val known = listOf("com.mexcpro.client", "com.mexc.global", "com.mexc.app")
+            for (pkg in known) {
+                if (packageManager.getLaunchIntentForPackage(pkg) != null) return pkg
+            }
+            return try {
+                val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val apps = packageManager.queryIntentActivities(mainIntent, 0)
+                apps.firstOrNull {
+                    val p = it.activityInfo?.packageName?.lowercase() ?: ""
+                    p.contains("mexc") && !p.contains("flippulse")
+                }?.activityInfo?.packageName
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        @JavascriptInterface
+        fun requestOverlayPermission() {
+            runOnUiThread {
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun toggleFloatingHud(symbol: String): Boolean {
+            val svc = FlipMonitorService.instance ?: return false
+            if (!svc.canShowOverlay()) {
+                requestOverlayPermission()
+                runOnUiThread {
+                    Toast.makeText(applicationContext, "Дозволь «Поверх інших додатків» для FlipPulse AI", Toast.LENGTH_LONG).show()
+                }
+                return false
+            }
+            if (svc.isOverlayShowing()) {
+                svc.hideFloatingHud()
+                return false
+            }
+            return svc.showFloatingHudForSymbol(symbol)
+        }
+
         @JavascriptInterface
         fun openMexcZeroFee(symbol: String, marketType: String) {
-            val url = if (marketType == "SPOT") {
-                "https://www.mexc.com/exchange/$symbol"
-            } else {
-                "https://futures.mexc.com/exchange/$symbol"
+            val svc = FlipMonitorService.instance
+            if (svc != null && svc.canShowOverlay()) {
+                svc.showFloatingHudForSymbol(symbol)
             }
-            openUrlExternal(url)
+            runOnUiThread {
+                val url = if (marketType == "SPOT") {
+                    "https://www.mexc.com/exchange/$symbol"
+                } else {
+                    "https://futures.mexc.com/exchange/$symbol"
+                }
+                val mexcPkg = findInstalledMexcPackage()
+                if (mexcPkg != null) {
+                    // 1. Try opening exact pair inside native MEXC Android app via App Link
+                    val deepIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        setPackage(mexcPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (deepIntent.resolveActivity(packageManager) != null) {
+                        try {
+                            startActivity(deepIntent)
+                            Toast.makeText(applicationContext, "Відкрито MEXC App ($symbol)", Toast.LENGTH_SHORT).show()
+                            return@runOnUiThread
+                        } catch (_: Exception) {
+                        }
+                    }
+                    // 2. Otherwise launch native MEXC Android app directly (no slow web browser!)
+                    val launchIntent = packageManager.getLaunchIntentForPackage(mexcPkg)?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (launchIntent != null) {
+                        try {
+                            startActivity(launchIntent)
+                            Toast.makeText(applicationContext, "Відкрито MEXC App — пара: ${symbol.replace("_USDT", "")}", Toast.LENGTH_SHORT).show()
+                            return@runOnUiThread
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                // 3. Fallback to web browser only if native MEXC app is not installed
+                openUrlExternal(url)
+            }
         }
     }
 }

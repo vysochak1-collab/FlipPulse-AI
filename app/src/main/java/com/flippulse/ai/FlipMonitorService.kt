@@ -43,6 +43,7 @@ class FlipMonitorService : Service() {
     private lateinit var updater: GitHubUpdater
     private lateinit var wsStream: MexcWsStream
     private lateinit var pcBridge: PcBridgeServer
+    private lateinit var floatingHud: FloatingHudOverlay
 
     private val snapshots = ConcurrentHashMap<String, MarketSnapshot>()
     private val signals = ConcurrentHashMap<String, FlipSignal>()
@@ -79,6 +80,7 @@ class FlipMonitorService : Service() {
         ai = FlipAiEngine(store)
         telegram = TelegramNotifier()
         updater = GitHubUpdater(applicationContext)
+        floatingHud = FloatingHudOverlay(applicationContext)
         loadSavedTrades()
         createNotificationChannels()
 
@@ -129,6 +131,7 @@ class FlipMonitorService : Service() {
         scanJob?.cancel()
         try { wsStream.stop() } catch (_: Exception) {}
         try { pcBridge.stop() } catch (_: Exception) {}
+        try { floatingHud.hide() } catch (_: Exception) {}
         scope.cancel()
     }
 
@@ -266,6 +269,9 @@ class FlipMonitorService : Service() {
                         checkOpenPositions(sym, snap.lastPrice, settings)
                         evaluateSignalAction(sig, settings)
 
+                        if (sym == activeSym && floatingHud.isShowing) {
+                            floatingHud.showOrUpdate(sig)
+                        }
                         if (sym == activeSym || prioritySym != null) {
                             currentBotStage = "$sym · ${sig.signalStage} (${sig.freshnessStatus}) · AI=${sig.aiScore}% · BTC=${btcContext.bias}"
                         }
@@ -681,6 +687,8 @@ class FlipMonitorService : Service() {
             put("wsConnected", wsStream.isConnected)
             put("pcBridgeRunning", pcBridge.isRunning)
             put("pcBridgeUrl", pcBridge.getUrl())
+            put("canDrawOverlay", floatingHud.canDraw())
+            put("overlayShowing", floatingHud.isShowing)
             put("settings", settings)
             put("hasApiKeys", store.hasApiCredentials())
             put("hasTelegram", store.hasTelegramCredentials())
@@ -851,6 +859,40 @@ class FlipMonitorService : Service() {
         addLog("SYSTEM", msg)
         return true to msg
     }
+
+    fun showFloatingHudForSymbol(symbol: String): Boolean {
+        if (!floatingHud.canDraw()) return false
+        val st = store.loadSettings()
+        val sym = symbol.ifBlank { st.optString("activeSymbol", "BTC_USDT") }
+        val baseSig = signals[sym] ?: signals.values.maxByOrNull { it.aiScore }
+        val freshSig = baseSig?.let { s ->
+            val isL = if (s.direction != "NEUTRAL") s.direction == "LONG" else s.prepareSide == "LONG"
+            val plan = ai.computePositionPlan(
+                depositUsdt = st.optDouble("accountBalanceUsdt", 500.0),
+                riskPerTradePct = st.optDouble("riskPerTradePct", 2.0),
+                entryPrice = s.entryPrice,
+                stopLoss = s.stopLoss,
+                tp1 = s.takeProfit1,
+                tp2 = s.takeProfit2,
+                isLong = isL,
+                maxUserLeverage = st.optInt("maxSafeLeverage", 20),
+                maxMarginSharePct = st.optDouble("maxMarginSharePct", 25.0),
+                makerFeePct = s.makerFeePct,
+                takerFeePct = s.takerFeePct
+            )
+            s.copy(positionPlan = plan)
+        }
+        floatingHud.showOrUpdate(freshSig)
+        return true
+    }
+
+    fun hideFloatingHud() {
+        floatingHud.hide()
+    }
+
+    fun canShowOverlay(): Boolean = floatingHud.canDraw()
+
+    fun isOverlayShowing(): Boolean = floatingHud.isShowing
 
     fun toggleScanning(): Boolean {
         isScanning = !isScanning

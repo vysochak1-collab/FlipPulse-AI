@@ -23,7 +23,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       clearTimeout(timer);
       sendResponse({
         ok: false,
-        error: err && err.name === "AbortError" ? "Таймаут (перевір Wi-Fi та чи відкритий додаток)" : String(err)
+        error: err && err.name === "AbortError" ? "Таймаут (перевір Wi-Fi і додаток на телефоні)" : String(err)
       });
     });
 
