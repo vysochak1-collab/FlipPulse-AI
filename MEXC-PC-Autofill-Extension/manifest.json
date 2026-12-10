@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "FlipPulse AI — MEXC PC Autofill",
-  "version": "2.1.0",
-  "description": "FlipPulse AI v2.1.0 — MAIN-world React автозаповнення MEXC Futures + синхронізація реальних угод і ліміток.",
+  "version": "2.1.1",
+  "description": "FlipPulse AI v2.1.1 — MAIN-world React автозаповнення MEXC Futures + синхронізація реальних угод і ліміток.",
   "permissions": [
     "storage"
   ],

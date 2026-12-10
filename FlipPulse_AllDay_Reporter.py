@@ -31,7 +31,7 @@ def copy_to_clipboard(text: str) -> bool:
 
 def fetch_state(bridge_url: str, timeout: float = 5.0) -> dict:
     url = bridge_url.rstrip("/") + "/api/state"
-    req = urllib.request.Request(url, headers={"User-Agent": "FlipPulseAllDayReporter/1.5"})
+    req = urllib.request.Request(url, headers={"User-Agent": "FlipPulseAllDayReporter/1.6"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -159,7 +159,7 @@ def main() -> int:
     last_report_ts = 0.0
     report_interval_sec = max(5.0, args.report_every_min * 60.0)
 
-    print(f"Запущено незалежний аналізатор FlipPulse AI v1.5 -> {args.url}")
+    print(f"Запущено незалежний аналізатор FlipPulse AI v1.6 -> {args.url}")
     print(f"Інтервал опитування: {args.poll_sec}с | Звіт кожні: {args.report_every_min} хв | Буфер обміну: {'ТАК' if args.clipboard else 'НІ'}\n")
 
     while True:
