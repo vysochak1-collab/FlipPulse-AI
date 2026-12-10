@@ -2,7 +2,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.type !== "FP_FETCH_BRIDGE") return false;
   const baseUrl = String(msg.url || "").trim().replace(/\/$/, "");
   if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
-    sendResponse({ ok: false, error: "Невірна адреса (потрібно http://192.168.x.x:8787)" });
+    sendResponse({ ok: false, error: "Введи адресу виду http://192.168.x.x:8787" });
     return false;
   }
 
@@ -21,8 +21,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })
     .catch((err) => {
       clearTimeout(timer);
-      sendResponse({ ok: false, error: err && err.name === "AbortError" ? "Таймаут зʼєднання з телефоном" : String(err) });
+      sendResponse({
+        ok: false,
+        error: err && err.name === "AbortError" ? "Таймаут (перевір Wi-Fi та чи відкритий додаток)" : String(err)
+      });
     });
 
-  return true; // keep message channel open for async response
+  return true;
 });

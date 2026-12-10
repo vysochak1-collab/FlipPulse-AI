@@ -21,7 +21,7 @@
   right: 16px;
   bottom: 16px;
   z-index: 999999;
-  width: 336px;
+  width: 344px;
   background: #0b1120;
   color: #e5edf8;
   border: 2px solid #10b981;
@@ -46,9 +46,7 @@
   background: transparent; border: none; color: #94a3b8; font-size: 17px; cursor: pointer; padding: 0 4px;
 }
 #flippulse-hud .fp-body { padding: 10px 11px; }
-#flippulse-hud .fp-bridge-row {
-  display: flex; gap: 5px; margin-bottom: 8px;
-}
+#flippulse-hud .fp-bridge-row { display: flex; gap: 5px; margin-bottom: 8px; }
 #flippulse-hud .fp-input {
   flex: 1;
   background: #090d16;
@@ -59,6 +57,7 @@
   font-size: 11px;
   outline: none;
 }
+#flippulse-hud .fp-input:focus { border-color: #38bdf8; }
 #flippulse-hud .fp-grid {
   display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px;
 }

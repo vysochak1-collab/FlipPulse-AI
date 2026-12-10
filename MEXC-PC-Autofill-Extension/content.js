@@ -16,175 +16,333 @@
     return m ? m[1].toUpperCase() : "";
   }
 
-  // React 16/17/18 + AntD compatible input setter (resets _valueTracker so React commits the change!)
-  function setReactInputValue(inputEl, value) {
-    if (!inputEl) return false;
-    try {
-      const strVal = String(value);
-      const lastVal = inputEl.value;
-      inputEl.focus();
-      const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
-      if (proto && proto.set) {
-        proto.set.call(inputEl, strVal);
-      } else {
-        inputEl.value = strVal;
-      }
-      if (inputEl._valueTracker) {
-        inputEl._valueTracker.setValue(lastVal);
-      }
-      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-      inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-      inputEl.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true }));
-      return true;
-    } catch (e) {
-      return false;
-    }
+  function isValidNum(v) {
+    if (v === null || v === undefined) return false;
+    const s = String(v).trim();
+    if (!s || s === "--" || s === "NaN") return false;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0;
   }
 
   function isVisible(el) {
     if (!el) return false;
     const rect = el.getBoundingClientRect();
     const st = window.getComputedStyle(el);
-    return rect.width > 18 && rect.height > 12 && st.visibility !== "hidden" && st.display !== "none";
+    return rect.width > 18 && rect.height > 12 && st.visibility !== "hidden" && st.display !== "none" && st.opacity !== "0";
   }
 
-  function getFieldContextText(inputEl) {
-    let cur = inputEl;
-    let combined = [
-      inputEl.placeholder || "",
-      inputEl.getAttribute("aria-label") || "",
-      inputEl.name || "",
-      inputEl.id || ""
-    ].join(" ");
-    for (let i = 0; i < 4 && cur && cur.parentElement; i++) {
-      cur = cur.parentElement;
-      const txt = (cur.innerText || "").replace(/\s+/g, " ").trim().slice(0, 140);
-      combined += " " + txt;
-      if (txt.length >= 6 && txt.length <= 85) break;
+  /**
+   * Dual-engine React 18 / AntD input setter:
+   * 1) Tries native value setter + _valueTracker reset + InputEvent("beforeinput"/"input") + change + blur
+   * 2) Verifies el.value actually stuck; if React rejected it, falls back to execCommand("selectAll") + execCommand("insertText")!
+   */
+  function setMexcInputValue(inputEl, rawVal) {
+    if (!inputEl || !isValidNum(rawVal)) return false;
+    const strVal = String(rawVal).trim();
+    try {
+      inputEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } catch (e) {}
+
+    try {
+      inputEl.focus();
+      inputEl.click();
+      const prevVal = inputEl.value;
+      const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+      if (desc && desc.set) {
+        desc.set.call(inputEl, strVal);
+      } else {
+        inputEl.value = strVal;
+      }
+      if (inputEl._valueTracker) {
+        inputEl._valueTracker.setValue(prevVal === strVal ? "" : prevVal);
+      }
+      inputEl.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: strVal, inputType: "insertText" }));
+      inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, data: strVal, inputType: "insertText" }));
+      inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+
+      // Fallback if React controlled input wiped or refused the synthetic setter
+      if (inputEl.value !== strVal) {
+        inputEl.focus();
+        try {
+          inputEl.select();
+        } catch (e) {}
+        document.execCommand("selectAll", false, null);
+        document.execCommand("insertText", false, strVal);
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      inputEl.dispatchEvent(new Event("blur", { bubbles: true }));
+      return inputEl.value.length > 0;
+    } catch (e) {
+      return false;
     }
-    return combined.toLowerCase();
   }
 
+  /**
+   * Finds the EXACT MEXC right-side order panel by anchoring on the "Open Long" / "Відкрити лонг" button
+   * and walking up its DOM parents — works in BOTH Market and Limit mode, any language, any zoom!
+   */
   function getOrderPanelRoot() {
-    const candidates = Array.from(document.querySelectorAll("aside, section, div")).filter((el) => {
-      const r = el.getBoundingClientRect();
-      return r.left > window.innerWidth * 0.50 && r.width >= 220 && r.width <= 520 && r.height >= 320;
+    const orderBtns = Array.from(document.querySelectorAll("button, div[role='button']")).filter((el) => {
+      if (el.closest("#flippulse-hud")) return false;
+      if (!isVisible(el)) return false;
+      const t = (el.textContent || "").trim().toLowerCase();
+      return t === "open long" || t === "buy/long" || t === "відкрити лонг" || t === "открыть лонг" || t === "купити/лонг" || t === "купить/лонг";
     });
-    for (const c of candidates) {
-      const txt = (c.innerText || "").toLowerCase();
-      const hasOrderBtn = txt.includes("open long") || txt.includes("відкрити лонг") || txt.includes("открыть лонг") || txt.includes("buy/long") || txt.includes("купити/лонг");
-      const hasPrice = txt.includes("price") || txt.includes("ціна") || txt.includes("цена");
-      if (hasOrderBtn && hasPrice) return c;
+
+    for (const btn of orderBtns) {
+      let cur = btn;
+      for (let depth = 0; depth < 12 && cur && cur.parentElement; depth++) {
+        cur = cur.parentElement;
+        const r = cur.getBoundingClientRect();
+        const txt = (cur.innerText || "").toLowerCase();
+        const hasTabs = (txt.includes("limit") || txt.includes("ліміт") || txt.includes("лимит")) &&
+                        (txt.includes("market") || txt.includes("ринок") || txt.includes("рынок"));
+        const hasOpenShort = txt.includes("open short") || txt.includes("sell/short") || txt.includes("відкрити шорт") || txt.includes("открыть шорт");
+        if (hasTabs && hasOpenShort && r.width >= 210 && r.width <= 620 && r.height >= 260) {
+          return cur;
+        }
+      }
     }
-    return document.body;
+
+    // Secondary fallback: rightmost panel containing Isolated/Cross + TP/SL
+    const panels = Array.from(document.querySelectorAll("aside, section, div")).filter((el) => {
+      if (el.closest("#flippulse-hud")) return false;
+      const r = el.getBoundingClientRect();
+      if (r.left < window.innerWidth * 0.45 || r.width < 210 || r.width > 560 || r.height < 280) return false;
+      const txt = (el.innerText || "").toLowerCase();
+      return (txt.includes("isolated") || txt.includes("cross") || txt.includes("ізольована") || txt.includes("изолированная")) &&
+             (txt.includes("tp/sl") || txt.includes("open long") || txt.includes("відкрити лонг"));
+    });
+    if (panels.length > 0) {
+      // Pick the SMALLEST enclosing container (innermost = exact order panel!)
+      panels.sort((a, b) => (a.getBoundingClientRect().width * a.getBoundingClientRect().height) - (b.getBoundingClientRect().width * b.getBoundingClientRect().height));
+      return panels[0];
+    }
+    return null;
   }
 
-  function expandTpSlIfCollapsed(root) {
-    const nodes = Array.from(root.querySelectorAll("label, span, div"));
-    for (const el of nodes) {
+  /**
+   * Automatically switches MEXC order panel from Market -> Limit if Limit tab isn't active yet.
+   */
+  function ensureLimitTab(root) {
+    if (!root) return false;
+    const candidates = Array.from(root.querySelectorAll("span, div, button, a")).filter((el) => {
+      if (!isVisible(el) || el.children.length > 1) return false;
       const t = (el.textContent || "").trim().toLowerCase();
-      if (t === "tp/sl" || t === "long tp/sl" || t === "short tp/sl" || t === "tp / sl" || t.includes("тейк-профіт") || t.includes("тейк-профит")) {
-        const cb = el.querySelector('input[type="checkbox"]') || (el.parentElement && el.parentElement.querySelector('input[type="checkbox"]'));
-        if (cb && !cb.checked) {
+      return t === "limit" || t === "ліміт" || t === "лимит";
+    });
+    if (candidates.length === 0) return false;
+
+    // Check if there is already a visible Price input inside the panel
+    const panelInputs = getPanelTextInputs(root);
+    const hasPriceAlready = panelInputs.some((inp) => {
+      const ctx = getOwnRowContext(inp);
+      return (ctx.includes("price") || ctx.includes("ціна") || ctx.includes("цена")) && !ctx.includes("take profit") && !ctx.includes("stop loss");
+    });
+    if (hasPriceAlready) return false;
+
+    candidates[0].click();
+    return true;
+  }
+
+  /**
+   * Reliably expands MEXC's TP/SL section (handles both native checkbox and AntD custom span wrappers!).
+   */
+  function ensureTpSlExpanded(root) {
+    if (!root) return false;
+    const existingInputs = getPanelTextInputs(root);
+    const hasTpOrSl = existingInputs.some((inp) => {
+      const ctx = getOwnRowContext(inp);
+      return ctx.includes("take profit") || ctx.includes("stop loss") || ctx.includes("тейк") || ctx.includes("стоп") || /\btp\b/.test(ctx) || /\bsl\b/.test(ctx);
+    });
+    if (hasTpOrSl) return false;
+
+    const nodes = Array.from(root.querySelectorAll("label, span, div")).filter((el) => {
+      if (!isVisible(el)) return false;
+      const t = (el.textContent || "").trim().toLowerCase();
+      return t === "tp/sl" || t === "tp / sl" || t === "long tp/sl" || t === "short tp/sl" || t === "тейк-профіт/стоп-лосс" || t === "тейк-профит/стоп-лосс";
+    });
+    for (const el of nodes) {
+      const cb = el.querySelector('input[type="checkbox"]') || (el.parentElement && el.parentElement.querySelector('input[type="checkbox"]'));
+      if (cb) {
+        if (!cb.checked) {
           cb.click();
           return true;
         }
+      } else {
+        // AntD custom checkbox without inner input -> click the label directly!
+        el.click();
+        return true;
       }
     }
     return false;
   }
 
-  function autofillMexcForm(payload) {
-    if (!payload) return { filled: [], missing: ["Немає даних сигналу"] };
-
-    const root = getOrderPanelRoot();
-    const expandedNow = expandTpSlIfCollapsed(root);
-
-    const inputs = Array.from(root.querySelectorAll("input")).filter((el) => {
+  function getPanelTextInputs(root) {
+    if (!root) return [];
+    return Array.from(root.querySelectorAll("input")).filter((el) => {
       if (el.closest("#flippulse-hud")) return false;
       if (el.disabled || el.readOnly) return false;
-      if (["checkbox", "radio", "hidden", "range", "search"].includes(el.type)) return false;
+      if (["checkbox", "radio", "hidden", "range", "search", "submit", "button"].includes(el.type)) return false;
       return isVisible(el);
     });
+  }
 
+  /**
+   * Tight row-level context extractor (stops BEFORE merging sibling fields like Price + Quantity!).
+   */
+  function getOwnRowContext(inputEl) {
+    const parts = [
+      inputEl.placeholder || "",
+      inputEl.getAttribute("aria-label") || "",
+      inputEl.name || "",
+      inputEl.id || ""
+    ];
+    let cur = inputEl;
+    for (let i = 0; i < 4 && cur && cur.parentElement; i++) {
+      const parent = cur.parentElement;
+      // Stop climbing as soon as parent encloses MORE THAN ONE text input (that means we hit the whole form!)
+      const innerTextInputs = Array.from(parent.querySelectorAll("input")).filter(
+        (x) => !["checkbox", "radio", "hidden", "range"].includes(x.type) && isVisible(x)
+      );
+      if (innerTextInputs.length > 1) break;
+      cur = parent;
+      const txt = (cur.innerText || "").replace(/\s+/g, " ").trim();
+      if (txt.length > 0 && txt.length <= 90) parts.push(txt);
+    }
+    // Also check immediately preceding label sibling above the input wrapper
+    if (cur && cur.previousElementSibling) {
+      const prevTxt = (cur.previousElementSibling.innerText || "").replace(/\s+/g, " ").trim();
+      if (prevTxt.length > 0 && prevTxt.length <= 60) parts.push(prevTxt);
+    }
+    return parts.join(" ").toLowerCase();
+  }
+
+  function fillFieldsOnce(root, payload) {
+    const inputs = getPanelTextInputs(root);
     const filled = [];
-    let priceDone = false;
-    let qtyDone = false;
-    let tpDone = false;
-    let slDone = false;
+    let priceInp = null;
+    let qtyInp = null;
+    let tpInp = null;
+    let slInp = null;
 
     const symBase = (payload.sym || detectCurrentSymbol() || "BTC_USDT").split("_")[0].toLowerCase();
 
+    // Pass 1: Label-based exact classification using isolated single-row context
     for (const inp of inputs) {
-      const ctx = getFieldContextText(inp);
-
-      // 1. Take Profit
-      if (!tpDone && payload.tp && (ctx.includes("take profit") || ctx.includes("тейк") || ctx.includes("tp price") || /\btp\b/.test(ctx))) {
-        if (setReactInputValue(inp, payload.tp)) {
-          tpDone = true;
-          filled.push("TP: " + payload.tp);
-        }
+      const ctx = getOwnRowContext(inp);
+      if (!tpInp && (ctx.includes("take profit") || ctx.includes("тейк") || ctx.includes("tp price") || /\btp\b/.test(ctx)) && !ctx.includes("roi") && !ctx.includes("%")) {
+        tpInp = inp;
         continue;
       }
-
-      // 2. Stop Loss
-      if (!slDone && payload.sl && (ctx.includes("stop loss") || ctx.includes("стоп") || ctx.includes("sl price") || /\bsl\b/.test(ctx))) {
-        if (setReactInputValue(inp, payload.sl)) {
-          slDone = true;
-          filled.push("SL: " + payload.sl);
-        }
+      if (!slInp && (ctx.includes("stop loss") || ctx.includes("стоп") || ctx.includes("sl price") || /\bsl\b/.test(ctx)) && !ctx.includes("roi") && !ctx.includes("%")) {
+        slInp = inp;
         continue;
       }
-
-      // 3. Price (Limit)
-      if (!priceDone && payload.entry && (ctx.includes("price") || ctx.includes("ціна") || ctx.includes("цена")) && !ctx.includes("trigger") && !ctx.includes("тригер")) {
-        if (setReactInputValue(inp, payload.entry)) {
-          priceDone = true;
-          filled.push("Ціна: " + payload.entry);
-        }
+      if (!priceInp && (ctx.includes("price") || ctx.includes("ціна") || ctx.includes("цена")) && !ctx.includes("trigger") && !ctx.includes("тригер") && !ctx.includes("take") && !ctx.includes("stop")) {
+        priceInp = inp;
         continue;
       }
-
-      // 4. Quantity / Margin / Cost / Value
-      if (!qtyDone && (ctx.includes("quantity") || ctx.includes("amount") || ctx.includes("cost") || ctx.includes("value") || ctx.includes("кількість") || ctx.includes("количество") || ctx.includes("сума") || ctx.includes("сумма") || ctx.includes("обсяг") || ctx.includes("объем") || ctx.includes("маржа"))) {
-        let valToUse = payload.usdt;
-        let labelUnit = "USDT";
-        if (ctx.includes("cost") || ctx.includes("маржа") || ctx.includes("вартість") || ctx.includes("стоимость")) {
-          valToUse = payload.margin;
-          labelUnit = "Маржа";
-        } else if (ctx.includes(symBase) && !ctx.includes("usdt")) {
-          valToUse = payload.qty;
-          labelUnit = symBase.toUpperCase();
-        }
-        if (valToUse && setReactInputValue(inp, valToUse)) {
-          qtyDone = true;
-          filled.push("Обсяг: " + valToUse + " " + labelUnit);
-        }
+      if (!qtyInp && (ctx.includes("quantity") || ctx.includes("amount") || ctx.includes("cost") || ctx.includes("value") || ctx.includes("кількість") || ctx.includes("количество") || ctx.includes("сума") || ctx.includes("сумма") || ctx.includes("обсяг") || ctx.includes("объем") || ctx.includes("маржа"))) {
+        qtyInp = inp;
         continue;
       }
     }
 
-    // If TP/SL was just expanded, retry TP/SL inputs after 250ms
-    if (expandedNow && (!tpDone || !slDone)) {
-      setTimeout(() => {
-        if (activePayload) runFillWithReport(true);
-      }, 300);
+    // Pass 2: Safe positional fallback inside the verified MEXC order panel (Top 2 inputs in Limit mode = Price & Quantity)
+    const remaining = inputs.filter((x) => x !== priceInp && x !== qtyInp && x !== tpInp && x !== slInp);
+    if (!priceInp && remaining.length >= 2) {
+      priceInp = remaining.shift();
+    }
+    if (!qtyInp && remaining.length >= 1) {
+      qtyInp = remaining.shift();
+    }
+
+    if (priceInp && isValidNum(payload.entry)) {
+      if (setMexcInputValue(priceInp, payload.entry)) filled.push("Ціна " + payload.entry);
+    }
+
+    if (qtyInp) {
+      const qCtx = getOwnRowContext(qtyInp);
+      let val = payload.usdt;
+      let unit = "USDT";
+      if (qCtx.includes("cost") || qCtx.includes("маржа") || qCtx.includes("вартість") || qCtx.includes("стоимость")) {
+        val = payload.margin;
+        unit = "Маржа";
+      } else if (qCtx.includes(symBase) && !qCtx.includes("usdt")) {
+        val = payload.qty;
+        unit = symBase.toUpperCase();
+      }
+      if (isValidNum(val) && setMexcInputValue(qtyInp, val)) {
+        filled.push("Обсяг " + val + " " + unit);
+      }
+    }
+
+    if (tpInp && isValidNum(payload.tp)) {
+      if (setMexcInputValue(tpInp, payload.tp)) filled.push("TP " + payload.tp);
+    }
+    if (slInp && isValidNum(payload.sl)) {
+      if (setMexcInputValue(slInp, payload.sl)) filled.push("SL " + payload.sl);
     }
 
     const missing = [];
-    if (!priceDone) missing.push("Ціна (перевір Limit)");
-    if (!qtyDone) missing.push("Обсяг");
-    if (!tpDone) missing.push("TP");
-    if (!slDone) missing.push("SL");
-    return { filled, missing };
+    if (!priceInp) missing.push("Ціна");
+    if (!qtyInp) missing.push("Обсяг");
+    if (!tpInp) missing.push("TP");
+    if (!slInp) missing.push("SL");
+    return { totalInputs: inputs.length, filled, missing };
+  }
+
+  /**
+   * Orchestrates 3-step async fill:
+   * 1) Finds exact MEXC order panel
+   * 2) Switches Market -> Limit if needed
+   * 3) Expands TP/SL if collapsed -> waits for React mount -> fills all 4 fields!
+   */
+  function runAutofillSequence(silent) {
+    if (!activePayload || !isValidNum(activePayload.entry)) {
+      if (!silent) updateHudStatus("Немає цифр сигналу — натисни «Синхр.» або відкрий пару з PC_FlipDesk / Telegram.");
+      return;
+    }
+    const root = getOrderPanelRoot();
+    if (!root) {
+      if (!silent) updateHudStatus("Не знайдено праву панель ордерів MEXC (розгорни вікно браузера на повний екран).");
+      return;
+    }
+
+    const switchedLimit = ensureLimitTab(root);
+    const delay1 = switchedLimit ? 300 : 30;
+
+    setTimeout(() => {
+      const root2 = getOrderPanelRoot() || root;
+      const expandedTpSl = ensureTpSlExpanded(root2);
+      const delay2 = expandedTpSl ? 360 : 40;
+
+      setTimeout(() => {
+        const root3 = getOrderPanelRoot() || root2;
+        const res = fillFieldsOnce(root3, activePayload);
+        if (res.filled.length > 0) {
+          let msg = "✅ Вставлено (" + res.filled.length + "/" + Math.max(res.totalInputs, 2) + "): " + res.filled.join(" | ");
+          if (res.missing.length > 0) msg += " · перевір: " + res.missing.join(", ");
+          updateHudStatus(msg);
+        } else if (!silent) {
+          updateHudStatus("Знайдено " + res.totalInputs + " полів, але MEXC не прийняв значення. Клікни по плитках вище щоб скопіювати.");
+        }
+      }, delay2);
+    }, delay1);
   }
 
   function helpSetLeverage(lev) {
+    if (!isValidNum(lev)) return;
     const root = getOrderPanelRoot();
+    if (!root) {
+      updateHudStatus("Відкрий панель ордерів і вистав плече " + lev + "x Isolated вручну.");
+      return;
+    }
     const btns = Array.from(root.querySelectorAll("button, span, div")).filter((el) => {
-      if (el.closest("#flippulse-hud")) return false;
-      const t = (el.textContent || "").trim();
-      return /^\d{1,3}x$/i.test(t) && isVisible(el);
+      if (el.closest("#flippulse-hud") || !isVisible(el) || el.children.length > 1) return false;
+      return /^\d{1,3}x$/i.test((el.textContent || "").trim());
     });
     if (btns.length > 0) {
       btns[0].click();
@@ -192,14 +350,14 @@
         const modalInputs = Array.from(document.querySelectorAll('div[role="dialog"] input, .ant-modal input'))
           .filter((el) => isVisible(el) && el.type !== "range");
         if (modalInputs.length > 0) {
-          setReactInputValue(modalInputs[0], String(lev));
-          updateHudStatus("Плече " + lev + "x підставлено — натисни Confirm (Підтвердити)!");
+          setMexcInputValue(modalInputs[0], String(lev));
+          updateHudStatus("Плече " + lev + "x вставлено у вікно — натисни Confirm (Підтвердити)!");
         } else {
-          updateHudStatus("Обери " + lev + "x Isolated у відкритому вікні плеча.");
+          updateHudStatus("Обери " + lev + "x Isolated у відкритому вікні плеча MEXC.");
         }
-      }, 350);
+      }, 380);
     } else {
-      updateHudStatus("Натисни на іконку плеча (напр. 10x) праворуч угорі та вистав " + lev + "x Isolated.");
+      updateHudStatus("Натисни на кнопку плеча (напр. 20X) праворуч угорі та вистав " + lev + "x Isolated.");
     }
   }
 
@@ -233,19 +391,16 @@
     fab.id = "fp-toggle-fab";
     fab.textContent = "⚡ FlipPulse";
     fab.onclick = () => {
-      hudOpen = true;
-      renderHud(activePayload);
+      openOrUpdateHud(activePayload);
     };
     document.body.appendChild(fab);
   }
 
-  function renderHud(payload) {
-    const old = document.getElementById("flippulse-hud");
-    if (old) old.remove();
-    const fab = document.getElementById("fp-toggle-fab");
-    if (fab) fab.style.display = "none";
-    hudOpen = true;
-
+  /**
+   * Creates HUD once and updates text nodes IN-PLACE so background 3s sync NEVER wipes
+   * the IP input box while the user is typing or pasting!
+   */
+  function openOrUpdateHud(payload) {
     const p = payload || {
       sym: detectCurrentSymbol() || "BTC_USDT",
       dir: "ОЧІКУВАННЯ",
@@ -259,85 +414,95 @@
       lev: "--"
     };
 
-    const hud = document.createElement("div");
-    hud.id = "flippulse-hud";
+    const fab = document.getElementById("fp-toggle-fab");
+    if (fab) fab.style.display = "none";
+    hudOpen = true;
+
+    let hud = document.getElementById("flippulse-hud");
+    if (!hud) {
+      hud = document.createElement("div");
+      hud.id = "flippulse-hud";
+      hud.innerHTML =
+        '<div class="fp-head">' +
+          '<div class="fp-title" id="fp-title-el">⚡ FLIPPULSE</div>' +
+          '<button class="fp-close" id="fp-close-btn" title="Згорнути">×</button>' +
+        '</div>' +
+        '<div class="fp-body">' +
+          '<div class="fp-bridge-row">' +
+            '<input class="fp-input" id="fp-bridge-in" type="text" placeholder="IP телефону: http://192.168.x.x:8787" />' +
+            '<button class="fp-btn dark" id="fp-sync-btn">Синхр.</button>' +
+          '</div>' +
+          '<div class="fp-grid">' +
+            '<div class="fp-cell" id="fp-c-lev"><span>Плече ISO</span><b id="fp-v-lev" style="color:#fbbf24;">--</b></div>' +
+            '<div class="fp-cell" id="fp-c-margin"><span>Маржа ($)</span><b id="fp-v-margin" style="color:#38bdf8;">--</b></div>' +
+            '<div class="fp-cell" id="fp-c-usdt"><span>Позиція ($)</span><b id="fp-v-usdt">--</b></div>' +
+            '<div class="fp-cell" id="fp-c-entry"><span>Вхід Limit</span><b id="fp-v-entry">--</b></div>' +
+            '<div class="fp-cell" id="fp-c-sl"><span>Стоп SL</span><b id="fp-v-sl" style="color:#f87171;">--</b></div>' +
+            '<div class="fp-cell" id="fp-c-tp"><span>Ціль TP2</span><b id="fp-v-tp" style="color:#34d399;">--</b></div>' +
+          '</div>' +
+          '<div class="fp-log" id="fp-hud-status">Введи адресу PC Bridge з телефону або відкрий пару з PC_FlipDesk / Telegram.</div>' +
+          '<div class="fp-btns">' +
+            '<button class="fp-btn" id="fp-fill-btn">⚡ Заповнити форму</button>' +
+            '<button class="fp-btn amber" id="fp-lev-btn">Плече</button>' +
+          '</div>' +
+          '<div class="fp-safe">🛡 Anti-Ban: ордер НЕ відправляється автоматично · клік на плитку копіює цифру</div>' +
+        '</div>';
+      document.body.appendChild(hud);
+
+      const bridgeInput = document.getElementById("fp-bridge-in");
+      if (bridgeUrl) bridgeInput.value = bridgeUrl;
+
+      document.getElementById("fp-close-btn").onclick = () => {
+        hud.remove();
+        hudOpen = false;
+        ensureFab();
+        const f = document.getElementById("fp-toggle-fab");
+        if (f) f.style.display = "block";
+      };
+      document.getElementById("fp-fill-btn").onclick = () => runAutofillSequence(false);
+      document.getElementById("fp-lev-btn").onclick = () => {
+        if (activePayload && isValidNum(activePayload.lev)) helpSetLeverage(activePayload.lev);
+      };
+      document.getElementById("fp-sync-btn").onclick = () => {
+        const val = (document.getElementById("fp-bridge-in").value || "").trim().replace(/\/$/, "");
+        bridgeUrl = val;
+        if (chrome.storage && chrome.storage.local) {
+          chrome.storage.local.set({ fp_bridge_url: val });
+        }
+        if (!bridgeTimer && bridgeUrl) {
+          bridgeTimer = setInterval(() => pullFromPhoneBridge(false), 3000);
+        }
+        pullFromPhoneBridge(true);
+      };
+      ["lev", "margin", "usdt", "entry", "sl", "tp"].forEach((k) => {
+        const cell = document.getElementById("fp-c-" + k);
+        if (cell) {
+          cell.onclick = () => {
+            const v = activePayload && activePayload[k];
+            if (v && v !== "--") {
+              copyText(v, cell);
+              updateHudStatus("Скопійовано: " + v);
+            }
+          };
+        }
+      });
+    }
+
+    // In-place update of classes and values (never touches #fp-bridge-in focus!)
+    hud.classList.remove("fp-short", "fp-prep");
     if (p.stage === "PREPARE") hud.classList.add("fp-prep");
     else if (p.dir === "SHORT") hud.classList.add("fp-short");
 
     const dirColor = p.dir === "SHORT" ? "#f87171" : (p.dir === "LONG" ? "#34d399" : "#38bdf8");
     const stageTxt = p.stage === "PREPARE" ? "🟡 ПІДГОТОВКА" : (p.stage === "ENTER" ? "🟢 ВХІД ЗАРАЗ" : "⚡ FLIPPULSE");
-
-    hud.innerHTML =
-      '<div class="fp-head">' +
-        '<div class="fp-title">' + stageTxt + ' · ' + p.sym + ' <span style="color:' + dirColor + ';">' + p.dir + '</span></div>' +
-        '<button class="fp-close" id="fp-close-btn" title="Згорнути">×</button>' +
-      '</div>' +
-      '<div class="fp-body">' +
-        '<div class="fp-bridge-row">' +
-          '<input class="fp-input" id="fp-bridge-in" type="text" placeholder="IP телефону: http://192.168.x.x:8787" value="' + (bridgeUrl || "") + '" />' +
-          '<button class="fp-btn dark" id="fp-sync-btn">Синхр.</button>' +
-        '</div>' +
-        '<div class="fp-grid">' +
-          '<div class="fp-cell" data-copy="' + p.lev + '"><span>Плече ISO</span><b style="color:#fbbf24;">' + p.lev + 'x</b></div>' +
-          '<div class="fp-cell" data-copy="' + p.margin + '"><span>Маржа ($)</span><b style="color:#38bdf8;">$' + p.margin + '</b></div>' +
-          '<div class="fp-cell" data-copy="' + p.usdt + '"><span>Позиція ($)</span><b>$' + p.usdt + '</b></div>' +
-          '<div class="fp-cell" data-copy="' + p.entry + '"><span>Вхід Maker</span><b>' + p.entry + '</b></div>' +
-          '<div class="fp-cell" data-copy="' + p.sl + '"><span>Стоп SL</span><b style="color:#f87171;">' + p.sl + '</b></div>' +
-          '<div class="fp-cell" data-copy="' + p.tp + '"><span>Ціль TP2</span><b style="color:#34d399;">' + p.tp + '</b></div>' +
-        '</div>' +
-        '<div class="fp-log" id="fp-hud-status">' + (payload ? "Готово до автозаповнення форми MEXC." : "Введи адресу PC Bridge з додатку на телефоні та натисни «Синхр.» (або перейди з PC_FlipDesk / Telegram).") + '</div>' +
-        '<div class="fp-btns">' +
-          '<button class="fp-btn" id="fp-fill-btn">⚡ Заповнити форму</button>' +
-          '<button class="fp-btn amber" id="fp-lev-btn">Плече ' + p.lev + 'x</button>' +
-        '</div>' +
-        '<div class="fp-safe">🛡 Anti-Ban: ордер НЕ відправляється автоматично · клік на плитку копіює цифру</div>' +
-      '</div>';
-
-    document.body.appendChild(hud);
-
-    document.getElementById("fp-close-btn").onclick = () => {
-      hud.remove();
-      hudOpen = false;
-      ensureFab();
-      const f = document.getElementById("fp-toggle-fab");
-      if (f) f.style.display = "block";
-    };
-    document.getElementById("fp-fill-btn").onclick = () => runFillWithReport(false);
-    document.getElementById("fp-lev-btn").onclick = () => {
-      if (activePayload && activePayload.lev && activePayload.lev !== "--") helpSetLeverage(activePayload.lev);
-    };
-    document.getElementById("fp-sync-btn").onclick = () => {
-      const val = (document.getElementById("fp-bridge-in").value || "").trim().replace(/\/$/, "");
-      bridgeUrl = val;
-      if (chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({ fp_bridge_url: val });
-      }
-      pullFromPhoneBridge(true);
-    };
-    hud.querySelectorAll(".fp-cell").forEach((cell) => {
-      cell.onclick = () => {
-        const v = cell.getAttribute("data-copy");
-        if (v && v !== "--") {
-          copyText(v, cell);
-          updateHudStatus("Скопійовано: " + v);
-        }
-      };
-    });
-  }
-
-  function runFillWithReport(silent) {
-    if (!activePayload) {
-      updateHudStatus("Немає активного сигналу — натисни «Синхр.» або відкрий пару з PC_FlipDesk / Telegram.");
-      return;
-    }
-    const res = autofillMexcForm(activePayload);
-    if (res.filled.length > 0) {
-      let msg = "✅ Заповнено: " + res.filled.join(" | ");
-      if (res.missing.length > 0) msg += " (перевір: " + res.missing.join(", ") + ")";
-      updateHudStatus(msg);
-    } else if (!silent) {
-      updateHudStatus("Поля не знайдено: переконайся, що на MEXC вибрано вкладку «Limit» (Ліміт) праворуч.");
-    }
+    document.getElementById("fp-title-el").innerHTML = stageTxt + " · " + p.sym + ' <span style="color:' + dirColor + ';">' + p.dir + "</span>";
+    document.getElementById("fp-v-lev").textContent = p.lev + "x";
+    document.getElementById("fp-v-margin").textContent = "$" + p.margin;
+    document.getElementById("fp-v-usdt").textContent = "$" + p.usdt;
+    document.getElementById("fp-v-entry").textContent = p.entry;
+    document.getElementById("fp-v-sl").textContent = p.sl;
+    document.getElementById("fp-v-tp").textContent = p.tp;
+    document.getElementById("fp-lev-btn").textContent = "Плече " + p.lev + "x";
   }
 
   function pullFromPhoneBridge(manualClick) {
@@ -355,9 +520,9 @@
         const s = resp.data || {};
         const curSym = detectCurrentSymbol();
         const radar = Array.isArray(s.radar) ? s.radar : [];
-        let sig = radar.find((r) => r.symbol === curSym) || s.activeSignal || radar[0];
+        const sig = radar.find((r) => r.symbol === curSym) || s.activeSignal || radar[0];
         if (!sig) {
-          if (manualClick) updateHudStatus("Зʼєднано з телефоном! Очікуємо дані по " + (curSym || "парах") + "...");
+          if (manualClick) updateHudStatus("Зʼєднано з телефоном! Очікуємо скан по " + (curSym || "парах") + "...");
           return;
         }
         const pl = sig.positionPlan || {};
@@ -369,17 +534,17 @@
           entry: fmtNum(sig.entryPrice),
           sl: fmtNum(sig.stopLoss),
           tp: fmtNum(sig.takeProfit2),
-          margin: pl.marginUsdt ? Number(pl.marginUsdt).toFixed(2) : "25.00",
-          usdt: pl.notionalUsdt ? Number(pl.notionalUsdt).toFixed(1) : "125.0",
+          margin: pl.marginUsdt ? Number(pl.marginUsdt).toFixed(2) : "10.00",
+          usdt: pl.notionalUsdt ? Number(pl.notionalUsdt).toFixed(1) : "50.0",
           qty: pl.qtyCoins ? Number(pl.qtyCoins).toFixed(5) : "0.001",
           lev: String(pl.recommendedLeverage || 5)
         };
         if (hudOpen) {
-          renderHud(activePayload);
-          if (manualClick) runFillWithReport(false);
+          openOrUpdateHud(activePayload);
+          if (manualClick) runAutofillSequence(false);
         } else if (sig.signalStage === "ENTER" || sig.signalStage === "PREPARE") {
-          renderHud(activePayload);
-          runFillWithReport(true);
+          openOrUpdateHud(activePayload);
+          runAutofillSequence(true);
         }
       });
     } catch (e) {}
@@ -415,6 +580,8 @@
       chrome.storage.local.get(["fp_bridge_url"], (res) => {
         if (res && res.fp_bridge_url) {
           bridgeUrl = res.fp_bridge_url;
+          const inp = document.getElementById("fp-bridge-in");
+          if (inp && !inp.value) inp.value = bridgeUrl;
           if (!bridgeTimer) {
             bridgeTimer = setInterval(() => pullFromPhoneBridge(false), 3000);
           }
@@ -425,9 +592,8 @@
     const p = parseHashPayload();
     if (p) {
       activePayload = p;
-      renderHud(p);
-      setTimeout(() => runFillWithReport(true), 1000);
-      setTimeout(() => runFillWithReport(true), 2400);
+      openOrUpdateHud(p);
+      setTimeout(() => runAutofillSequence(true), 1100);
     }
   }
 
@@ -435,8 +601,8 @@
     const p = parseHashPayload();
     if (p) {
       activePayload = p;
-      renderHud(p);
-      setTimeout(() => runFillWithReport(true), 800);
+      openOrUpdateHud(p);
+      setTimeout(() => runAutofillSequence(true), 900);
     }
   });
 

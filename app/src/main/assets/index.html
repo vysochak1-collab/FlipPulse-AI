@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-<title>FlipPulse AI v1.7.0</title>
+<title>FlipPulse AI v1.7.1</title>
 <style>
   :root {
     --bg: #090d16;
@@ -19,12 +19,19 @@
     --purple: #a78bfa;
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  body {
+  html, body {
     margin: 0;
+    padding: 0;
+    width: 100%;
+    max-width: 100vw;
+    overflow-x: hidden;
+    touch-action: pan-y;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-size: 13px;
+  }
+  body {
     padding-bottom: 68px;
   }
   .topbar {
@@ -108,8 +115,10 @@
     margin-bottom: 6px;
   }
   .price-main { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; }
-  .canvas-wrap { width: 100%; position: relative; }
-  canvas { display: block; width: 100%; border-radius: 8px; background: #0c1220; }
+  .canvas-wrap { width: 100%; max-width: 100%; overflow: hidden; position: relative; }
+  canvas { display: block; width: 100%; max-width: 100%; border-radius: 8px; background: #0c1220; touch-action: pan-y; }
+  #priceCanvas { height: 235px; }
+  #subCanvas { height: 72px; }
 
   .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
   .grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
@@ -283,7 +292,7 @@
 <div class="topbar">
   <div class="brand">
     <span id="scanDot" class="dot"></span>
-    <span id="appTitle">FlipPulse AI v1.7.0</span>
+    <span id="appTitle">FlipPulse AI v1.7.1</span>
   </div>
   <div class="badges">
     <span id="wsBadge" class="pill">WS...</span>
@@ -373,16 +382,16 @@
         </div>
         <div id="planBox" style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.35);border-radius:8px;padding:7px;">
           <div style="text-align:center;"><span style="display:block;font-size:9px;color:var(--muted);">ПЛЕЧЕ (ISO)</span><b id="pLev" style="font-size:14px;color:var(--amber);">--x</b></div>
-          <div style="text-align:center;"><span style="display:block;font-size:9px;color:var(--muted);">МАРЖА (СВОЇ)</span><b id="pMargin" style="font-size:13px;color:var(--cyan);">$--</b></div>
-          <div style="text-align:center;"><span style="display:block;font-size:9px;color:var(--muted);">ОБСЯГ ПОЗИЦІЇ</span><b id="pNotional" style="font-size:13px;">$--</b></div>
+          <div style="text-align:center;" onclick="copyTextEl('pMargin')"><span style="display:block;font-size:9px;color:var(--muted);">МАРЖА (КОП.)</span><b id="pMargin" style="font-size:13px;color:var(--cyan);">$--</b></div>
+          <div style="text-align:center;" onclick="copyTextEl('pNotional')"><span style="display:block;font-size:9px;color:var(--muted);">ОБСЯГ (КОП.)</span><b id="pNotional" style="font-size:13px;">$--</b></div>
           <div style="text-align:center;"><span style="display:block;font-size:9px;color:var(--muted);">РИЗИК SL</span><b id="pRisk" class="short-txt" style="font-size:11px;">-$--</b></div>
           <div style="text-align:center;"><span style="display:block;font-size:9px;color:var(--muted);">ПРОФІТ TP2</span><b id="pTp2" class="long-txt" style="font-size:11px;">+$--</b></div>
           <div style="text-align:center;"><span style="display:block;font-size:9px;color:var(--muted);">ЛІКВІДАЦІЯ</span><b id="pLiq" style="font-size:11px;color:#cbd5e1;">--</b></div>
         </div>
         <div class="levels">
-          <div class="lvl"><span>Вхід (Maker)</span><b id="sigEntry">--</b></div>
-          <div class="lvl"><span>Стоп (SL)</span><b id="sigSl" class="short-txt">--</b></div>
-          <div class="lvl"><span>Ціль (TP2)</span><b id="sigTp" class="long-txt">--</b></div>
+          <div class="lvl" onclick="copyTextEl('sigEntry')"><span>Вхід (клік=коп.)</span><b id="sigEntry">--</b></div>
+          <div class="lvl" onclick="copyTextEl('sigSl')"><span>Стоп SL (коп.)</span><b id="sigSl" class="short-txt">--</b></div>
+          <div class="lvl" onclick="copyTextEl('sigTp')"><span>Ціль TP2 (коп.)</span><b id="sigTp" class="long-txt">--</b></div>
         </div>
         <ul class="reasons" id="sigReasons"><li>Збір даних з біржі MEXC...</li></ul>
         <div class="btn-row">
@@ -702,12 +711,20 @@ function renderState(s) {
   document.getElementById('reqRate').textContent = (sh.reqLast10s || 0) + '/' + (sh.maxReqPer10s || 18) + ' req/10s · ' + (sh.ordersLastHour || 0) + '/' + (sh.maxOrdersPerHour || 6) + ' орд/г';
   document.getElementById('shieldStatusTxt').textContent = sh.status || 'PROTECTED';
 
-  // Watchlist strip
-  const wl = (st.watchlist || 'BTC_USDT,ETH_USDT,SOL_USDT,HYPE_USDT').split(',').map(x => x.trim()).filter(Boolean);
+  // Watchlist strip (rebuild ONLY when watchlist actually changes so scroll never jumps!)
+  const wlRaw = st.watchlist || 'BTC_USDT,ETH_USDT,SOL_USDT,HYPE_USDT';
+  const wl = wlRaw.split(',').map(x => x.trim()).filter(Boolean);
   const activeSym = s.activeSymbol || 'BTC_USDT';
-  document.getElementById('pairStrip').innerHTML = wl.map(sym =>
-    '<div class="chip ' + (sym === activeSym ? 'active' : '') + '" onclick="selectPair(\'' + sym + '\')" >' + sym.replace('_USDT', '') + '</div>'
-  ).join('');
+  const stripEl = document.getElementById('pairStrip');
+  if (window._lastWlKey !== wlRaw) {
+    window._lastWlKey = wlRaw;
+    stripEl.innerHTML = wl.map(sym =>
+      '<div class="chip" data-sym="' + sym + '" onclick="selectPair(\'' + sym + '\')" >' + sym.replace('_USDT', '') + '</div>'
+    ).join('');
+  }
+  stripEl.querySelectorAll('.chip').forEach(ch => {
+    ch.classList.toggle('active', ch.getAttribute('data-sym') === activeSym);
+  });
 
   document.querySelectorAll('.chip.tf').forEach(el => {
     el.classList.toggle('active', el.getAttribute('data-tf') === (st.timeframe || 'Min5'));
@@ -939,13 +956,16 @@ function renderState(s) {
 function drawCharts(s) {
   const candles = (s.candles || []).slice(-65);
   const pc = document.getElementById('priceCanvas');
-  const dpr = window.devicePixelRatio || 1;
-  const w = pc.clientWidth || 340;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const parentW = pc.parentElement ? pc.parentElement.getBoundingClientRect().width : 0;
+  const w = Math.max(240, Math.floor(parentW || (window.innerWidth - 42)));
   const h = 235;
-  pc.width = w * dpr;
-  pc.height = h * dpr;
+  pc.style.width = w + 'px';
+  pc.style.height = h + 'px';
+  pc.width = Math.round(w * dpr);
+  pc.height = Math.round(h * dpr);
   const ctx = pc.getContext('2d');
-  ctx.scale(dpr, dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
   if (candles.length < 5) {
@@ -1064,10 +1084,12 @@ function drawCharts(s) {
 
   const sc = document.getElementById('subCanvas');
   const sh = 72;
-  sc.width = w * dpr;
-  sc.height = sh * dpr;
+  sc.style.width = w + 'px';
+  sc.style.height = sh + 'px';
+  sc.width = Math.round(w * dpr);
+  sc.height = Math.round(sh * dpr);
   const sctx = sc.getContext('2d');
-  sctx.scale(dpr, dpr);
+  sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   sctx.clearRect(0, 0, w, sh);
   const mid = sh / 2;
   sctx.strokeStyle = '#1f2b42';
@@ -1133,6 +1155,14 @@ function applyQuickDeposit() {
   document.getElementById('sBal').value = dep;
   document.getElementById('sRiskPct').value = rPct;
   updatePartialSettings({ accountBalanceUsdt: dep, riskPerTradePct: rPct });
+}
+function copyTextEl(id) {
+  if (!hasBridge()) return;
+  const el = document.getElementById(id);
+  if (!el) return;
+  const val = (el.textContent || '').replace(/[$,\s]/g, '');
+  if (!val || val === '--') return;
+  window.AndroidBridge.copyToClipboard(val);
 }
 function copyPcUrl() {
   if (!hasBridge() || !appState || !appState.pcBridgeUrl) return;
